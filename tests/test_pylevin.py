@@ -1,6 +1,5 @@
 import pylevin as levin
 import numpy as np
-import pytest
 
 def test_levin_integrate_bessel_single():
     x_length = 100

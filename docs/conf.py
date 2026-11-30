@@ -30,16 +30,17 @@ author = 'Robert Reischke'
 # Add any Sphinx extension module names here, as strings. They can be
 # extensions coming with Sphinx (named 'sphinx.ext.*') or your custom
 # ones.
-extensions = ['numpydoc', 'sphinx.ext.autosectionlabel']
+extensions = ['sphinx.ext.autodoc', 'numpydoc', 'sphinx.ext.autosectionlabel']
+# The API page is generated from the docstrings in src/pybind11_interface.cpp, so pylevin must be
+# importable: Read the Docs compiles and installs it (.readthedocs.yaml); locally, an in-place build
+# (python setup.py build_ext --inplace) in the repository root is found through this path.
+sys.path.insert(0, os.path.abspath(".."))
+autoclass_content = 'both'  # class docstring followed by the constructor's
+autodoc_member_order = 'bysource'
 numpydoc_show_class_members = False
-#autoclass_content = 'init'
-sys.path.insert(0, os.path.abspath("./../src"))
+autosectionlabel_prefix_document = True
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ['_templates']
-autodoc_default_options = {
-    "members": True,
-    "private-members": True
-}
 
 # List of patterns, relative to source directory, that match files and
 # directories to ignore when looking for source files.
@@ -52,11 +53,10 @@ exclude_patterns = []
 # The theme to use for HTML and HTML Help pages.  See the documentation for
 # a list of builtin themes.
 #
-#html_theme = 'sphinx_rtd_theme'
+html_theme = 'sphinx_rtd_theme'
 html_logo = 'levin_logo.jpeg'
 html_theme_options = {
     'logo_only': True,
-    'display_version': False,
 }
 
 # autodoc_mock_imports = ["levin", "camb", "hmf"]
@@ -66,3 +66,30 @@ html_theme_options = {
 # relative to this directory. They are copied after the builtin static files,
 # so a file named "default.css" will overwrite the builtin "default.css".
 html_static_path = []
+
+
+def strip_annotations(app, what, name, obj, options, signature, return_annotation):
+    """pybind11 signatures carry the types (numpy.ndarray[numpy.float64], ...) and self; the
+    Parameters sections give the types, so the signatures keep only the names and defaults."""
+    if not signature:
+        return None
+    parts, depth, current = [], 0, ""
+    for character in signature[1:-1]:
+        depth += (character in "[(") - (character in "])")
+        if character == "," and depth == 0:
+            parts.append(current)
+            current = ""
+        else:
+            current += character
+    parts.append(current)
+    arguments = []
+    for part in parts:
+        argument, _, rest = part.partition(":")
+        default = rest.partition("=")[2].strip()
+        if argument.strip() and argument.strip() != "self":
+            arguments.append(argument.strip() + (f"={default}" if default else ""))
+    return "(" + ", ".join(arguments) + ")", None
+
+
+def setup(app):
+    app.connect("autodoc-process-signature", strip_annotations)

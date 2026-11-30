@@ -2,15 +2,15 @@ import sys
 import os
 from setuptools import setup
 from pathlib import Path
+import sysconfig
+
 from pybind11.setup_helpers import Pybind11Extension
 
-import distutils.sysconfig
-
-__version__ = "2.0.1"
+__version__ = "2.1.0"
 
 
 if (sys.platform[:6] == "darwin"
-        and (distutils.sysconfig.get_config_var("CC") == "clang"
+        and (sysconfig.get_config_var("CC") == "clang"
                 or os.environ.get("CC", "") == "clang")):
     # Apple Clang accepts OpenMP through the preprocessor driver flag, but
     # does not automatically link the OpenMP runtime.
@@ -20,7 +20,8 @@ else:
     compiler_args = []
     linker_args = []
 
-compiler_args += ["-O3", "-ffast-math", "-fassociative-math", "-pedantic"]
+# -ffast-math lets the compiler assume finite values: NaN checks in the code test the bits.
+compiler_args += ["-O3", "-ffast-math", "-pedantic"]
 if sys.platform[:6] != "darwin":
     compiler_args += ["-fopenmp"]
     linker_args += ["-fopenmp"]

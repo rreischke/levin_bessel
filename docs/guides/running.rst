@@ -5,7 +5,12 @@ This page summarises how to use ``levin``; all methods are described in the :doc
 
 * `levin_tutorial.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_tutorial.ipynb>`_: integrals over one, two and three Bessel functions, updating the integrand, diagonal mode and shared integrands, exporting the quadrature rules, and integrating many integrand sets at once.
 * `levin_cosmology_tutorial.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_cosmology_tutorial.ipynb>`_: repeated integrals across cosmologies, compared with new instances, ``hankl`` and the direct integral.
-* `levin_colab_gpu.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_colab_gpu.ipynb>`_ (`open in Colab <https://colab.research.google.com/github/rreischke/levin_bessel/blob/main/tutorial/levin_colab_gpu.ipynb>`_): ``jax`` on a GPU, the comparisons to ``hankl`` and ``CCL`` from the paper, and the angular power spectra of many narrow top-hat shells across cosmologies.
+* `levin_colab_gpu.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_colab_gpu.ipynb>`_ (`open in Colab <https://colab.research.google.com/github/rreischke/levin_bessel/blob/main/tutorial/levin_colab_gpu.ipynb>`__): ``jax`` on a GPU, the comparisons to ``hankl`` and ``CCL`` from the paper, and the angular power spectra of many narrow top-hat shells across cosmologies.
+* `levin_colab_cosmology_chain.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_colab_cosmology_chain.ipynb>`_ (`open in Colab <https://colab.research.google.com/github/rreischke/levin_bessel/blob/main/tutorial/levin_colab_cosmology_chain.ipynb>`__): the cosmology tutorial on a GPU, with the power spectrum in ``jax``, the comparison to ``hankl``, batches of cosmologies, and an ``emcee`` chain with all walkers evaluated together on the GPU, compared with a Fisher matrix from ``jax.jacfwd``.
+* `levin_cosmic_shear_chain.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_cosmic_shear_chain.ipynb>`_: an MCMC for tomographic cosmic shear with non-Limber spectra, compared with ``CCL``; with ``update_integrand`` on the CPU and entirely in ``jax`` (``cosmopower-jax`` emulators, exported rules, ``emcee`` and a Fisher matrix from exact derivatives).
+* `levin_galaxy_clustering_chain.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_galaxy_clustering_chain.ipynb>`_: the same for tomographic galaxy clustering, with non-Limber spectra at all multipoles, compared with ``CCL`` and with the Limber approximation, whose shift of the parameters the chains and the Fisher matrix quantify.
+* `levin_double_bessel_covariance.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_double_bessel_covariance.ipynb>`_: products of two Bessel functions, the Gaussian covariances of the redshift-space correlation function multipoles (spherical) and of the cosmic shear correlation functions :math:`\xi_\pm` (cylindrical, including :math:`J_0 J_4`), with ``update_integrand`` for other surveys.
+* `levin_triple_bessel_3pcf.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_triple_bessel_3pcf.ipynb>`_: products of three Bessel functions, a closed-form triangle integral and the Gaussian covariance of the three-point correlation function multipoles, checked with Gaussian random fields.
 
 
 A first integral
@@ -46,17 +51,17 @@ Repeated integrals
 
 An instance remembers the integrals it has calculated, so that calling it again with the same variables is much faster:
 
-1. The first call determines the subintervals (the bisection) for each integral.
-2. The second call stores each integral as a quadrature rule, :math:`I = \sum_n w_n f(x_n)`, with weights that do not depend on :math:`f`.
-3. Every later call only evaluates these rules for the current integrands.
+1. The first call determines the subintervals (the bisection) for each integral and stores each integral as a quadrature rule, :math:`I = \sum_n w_n f(x_n)`, with weights that do not depend on :math:`f`.
+2. Every later call only evaluates these rules for the current integrands.
 
-New integrands are passed with ``update_integrand``. The integration boundaries, ``k`` and ``ell`` must stay the same; otherwise create a new instance. The subintervals were chosen for the first integrands, so new integrands should be similar to them, as is usually the case in inference.
+Storing the rules makes the first call slightly slower, and already the second call is fast. With ``store_first_call = False`` in ``set_levin``, the first call only determines the subintervals and the second call stores the rules, solving the final subintervals again, so that only the third call is fast; this only pays off if every integral is needed once.
+
+New integrands are passed with ``update_integrand``. The integration boundaries, ``k`` and ``ell`` must stay the same; otherwise create a new instance. A call with a different number of integrals raises a ``ValueError``. The subintervals were chosen for the first integrands, so new integrands should be similar to them, as is usually the case in inference.
 
 .. code-block:: python
 
     x_min, x_max = np.full(k.size, x[0]), np.full(k.size, x[-1])
-    for _ in range(2):  # bisection, then storing the quadrature rules
-        lp.levin_integrate_bessel_single(x_min, x_max, k, ell, result)
+    lp.levin_integrate_bessel_single(x_min, x_max, k, ell, result)  # bisection, storing the quadrature rules
 
     for amplitude in np.linspace(0.5, 1.5, 100):
         lp.update_integrand(x, amplitude*f, True, True)
@@ -64,7 +69,7 @@ New integrands are passed with ``update_integrand``. The integration boundaries,
 
 The `cosmology tutorial <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_cosmology_tutorial.ipynb>`_ shows that this is accurate for correlation function multipoles across a range of cosmologies: the updated instance agrees with the direct integral as well as a new instance does, at a hundredth of the cost.
 
-Repeated calls are fastest with ``logy = False`` and an unchanged ``x``: the integrals are then weighted sums of the new samples, without computing the spline. ``update_integrand`` also accepts a new ``x``, of any length. ``set_levin`` discards the stored integrals.
+Repeated calls are fastest with ``logy = False`` and an unchanged ``x``: the integrals are then weighted sums of the new samples, without computing the spline. With ``logy = True`` every repeat call evaluates the exponential of the spline at every node, up to about 5 times slower, so use it only where a linear spline of the samples is not accurate enough (e.g. integrands over many orders of magnitude on a coarse grid). ``update_integrand`` also accepts a new ``x``, of any length; the first update with a new ``x`` takes about as long as a call on the old one, the following ones are fast again. ``set_levin`` discards the subintervals and the stored integrals, so that the next call starts afresh with the new settings.
 
 
 Diagonal mode and shared integrands
@@ -92,7 +97,7 @@ Like ``k`` and ``ell``, the indices must not change between calls.
 Exporting the quadrature rules
 ------------------------------
 
-After the second call, ``get_quadrature()`` returns the stored rules, so that repeated integrals can be evaluated elsewhere, for example with ``jax`` on a GPU, or with the integrands evaluated directly at the nodes instead of interpolated:
+After the first call, ``get_quadrature()`` returns the stored rules, so that repeated integrals can be evaluated elsewhere, for example with ``jax`` on a GPU, or with the integrands evaluated directly at the nodes instead of interpolated:
 
 .. code-block:: python
 
@@ -126,11 +131,11 @@ For a single integrand set this is about as fast as ``update_integrand`` and a r
 Accuracy and solvers
 --------------------
 
-``set_levin(n_col, maximum_bisections, relative_accuracy, super_accurate, verbose, tol_abs = 0.0, banded = True, max_ratio = 5.0, non_oscillatory = 0.5)`` controls the integration:
+``set_levin(n_col_in = 8, maximum_number_bisections_in = 32, relative_accuracy_in = 1e-3, super_accurate = False, verbose = False, tol_abs_in = 0.0, max_ratio = 5.0, non_oscillatory = 0.5, store_first_call = True)`` controls the integration; every argument can be given by keyword:
 
-* ``n_col`` collocation points per subinterval, ``maximum_bisections`` and the relative (``relative_accuracy``) and absolute (``tol_abs``) target accuracy set the adaptive bisection. Subintervals are also refined until the integrand is resolved on them, so that features such as the BAO wiggles of a power spectrum are not missed. As for any adaptive error estimate, choose the accuracy somewhat below the one you need.
+* ``n_col_in`` collocation points per subinterval, ``maximum_number_bisections_in`` and the relative (``relative_accuracy_in``) and absolute (``tol_abs_in``) target accuracy set the adaptive bisection. The error estimate of each subinterval includes the part of the integrand the collocation points do not resolve, so that features such as the BAO wiggles of a power spectrum are not missed. As for any adaptive error estimate, choose the accuracy somewhat below the one you need. With ``verbose = True``, integrals that reach ``maximum_bisections`` before the requested accuracy are listed and the call raises one ``RuntimeWarning`` with their number; without it they are not reported. Increase ``maximum_number_bisections_in`` or ``n_col_in`` then. Raising ``maximum_number_bisections_in`` costs nothing for the integrals that converge. This often concerns integrals close to zero, where the relative accuracy cannot be reached; ``tol_abs_in`` helps there only if all integrals are of similar size, since it applies to every integral alike.
 * ``super_accurate = True`` uses ``boost`` instead of ``gsl`` for the Bessel functions, which is needed at high orders.
-* ``banded`` selects a banded Chebyshev solver for single Bessel functions with at least 64 collocation points. Repeated calls use the stored quadrature rules with either solver.
+* ``store_first_call`` stores the quadrature rules in the first call (see `Repeated integrals`_); ``False`` stores them in the second.
 * ``max_ratio`` and ``non_oscillatory`` guard against wrong results on subintervals spanning many decades in ``x`` and on subintervals where the Bessel functions barely oscillate; ``0`` disables them.
 
-``nthread`` in the constructor sets the number of OpenMP threads, which are used over the integrals and over the integrands in ``update_integrand``.
+``nthread`` in the constructor sets the number of OpenMP threads, which are used over the integrals and over the integrands in ``update_integrand``; by default it is ``omp_get_max_threads()`` (``OMP_NUM_THREADS`` if set, otherwise all cores). ``logx`` and ``logy`` default to ``False``, and every argument of ``set_levin`` has a default, so ``lp.set_levin(relative_accuracy_in=1e-5)`` changes only the accuracy.

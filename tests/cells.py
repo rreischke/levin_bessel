@@ -2,7 +2,6 @@ import pyccl as ccl
 import pylevin as levin
 import numpy as np
 import time
-import numpy as np
 import matplotlib.pyplot as plt
 from scipy.interpolate import UnivariateSpline
 from scipy.integrate import simpson

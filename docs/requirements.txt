@@ -1,2 +1,4 @@
+sphinx
 numpydoc
 sphinx-rtd-theme
+numpy
