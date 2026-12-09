@@ -138,6 +138,40 @@ for $W$, we assume a Gaussian shell in redshift with width $\sigma_z = 0.01$ cen
 
 ![Comparison of `pylevin` with two other methods, the colour scheme is the same as in \autoref{fig:figure2}. **Left**: Transformation defined in $\mathrm{FT}(k)$ with the `pyfftlog` package. **Right**: angular power spectra, $C(\ell)$ computed with `pyCCL`. We show the relative difference between the two methods in the lower panel.  \label{fig:figure3}](paper_plot_3_joss.pdf)
 
+# Repeated calls in inference
+
+In a likelihood analysis, the same integrals are evaluated for many integrands $f(x)$ that differ only slightly. After the first call, `pylevin` stores every integral as a quadrature rule, $I = \sum_j w_j f(x_j)$, on the nodes of its final subintervals. `update_integrand` then replaces $f(x)$, and later calls only apply the stored rules. Because $f$ enters through a cubic spline on fixed samples, these rules can also be exported (`get_quadrature`) and contracted with the spline into a single matrix $W$, so that the integrals become $I = W\boldsymbol{f}$ for the samples $\boldsymbol{f}$ of the integrand. Being a matrix product, this form can be evaluated on a GPU and differentiated with `jax`. We demonstrate this with the multipoles of the galaxy correlation function in redshift space (`tutorial/levin_colab_cosmology_chain.ipynb`),
+
+$$
+\xi_\ell(s, z) = \frac{\mathrm{i}^\ell}{2\pi^2}\int_{k_\mathrm{min}}^{k_\mathrm{max}}\mathrm{d}k\, k^2 P_\ell(k, z)\, j_\ell(ks)\,,\quad P_\ell(k, z) = c_\ell(b, f)\,P_\mathrm{lin}(k, z)\,,
+$$
+
+with the Kaiser coefficients $c_0 = b^2 + 2bf/3 + f^2/5$, $c_2 = 4bf/3 + 4f^2/7$ and $c_4 = 8f^2/35$, and the linear bias $b = 2$.
+
+**Settings.** $P_\mathrm{lin}$ is the @eisenstein_1998 power spectrum with baryon wiggles from `CCL`, for $\Omega_\mathrm{c} = 0.27$, $\Omega_\mathrm{b} = 0.045$, $h = 0.67$, $\sigma_8 = 0.81$ and $n_\mathrm{s} = 0.96$. We compute $\ell = 0, 2, 4$ at six redshifts (scale factors evenly spaced between 1 and 0.4, i.e. $0 \le z \le 1.5$) and 80 separations evenly spaced between 0.2 and 300 Mpc: 18 integrands and 1440 integrals. The integrands $k^2P_\ell$ are sampled at $2^8$ logarithmically spaced wavenumbers between $10^{-4}$ and $10\,\mathrm{Mpc}^{-1}$, which are also the integration limits, and interpolated in $\log k$ and linearly in $y$. `pylevin` runs in diagonal mode (each integral uses its own integrand) with 32 collocation points per subinterval, a relative accuracy of $10^{-3}$, at most 32 bisections, `boost` Bessel functions and the default safeguards (`max_ratio` = 5, `non_oscillatory` = 0.5). With 32 instead of the default 8 collocation points, the rules of the fiducial cosmology stay accurate to $3\times 10^{-3}$ across the parameter range below (8 points: $8\times10^{-3}$) at the same cost of a repeated call. For `hankl`, the power spectra are evaluated at $2^{10}$ logarithmically spaced wavenumbers over the same range. The reference is the trapezoidal rule on $2\times 10^5$ logarithmically spaced wavenumbers at $z = 0$. Accuracy is quoted as $\max|s^2(\xi_\ell - \xi_\ell^\mathrm{ref})| / \max|s^2\xi_\ell^\mathrm{ref}|$ over $20 < s < 250$ Mpc.
+
+**Accuracy.** The first call (bisection and storing the rules) takes 0.16 s on eight threads of an Apple M3 and agrees with the reference to $4\times10^{-4}$ for all three multipoles, `hankl` to $10^{-2}$ for $\xi_0$. The stored rules have $3.3\times10^5$ nodes, and $W$ ($1440\times256$) takes 0.6 s to build. We then reuse the rules of the fiducial cosmology for ten cosmologies drawn uniformly from $0.15 \le \Omega_\mathrm{c} \le 0.5$, $0.5 \le h \le 1$, $0.6 \le \sigma_8 \le 1$ and $0.8 \le n_\mathrm{s} \le 1.2$. Over all of them, `update_integrand` deviates from a new instance by at most $2.6\times10^{-3}$ (all redshifts) and from the reference by at most $2.9\times10^{-3}$ ($z = 0$), compared with $3\times10^{-3}$ for a new instance and $2.9\times10^{-2}$ for `hankl`. The matrix product reproduces `update_integrand` to $4\times10^{-15}$.
+
+**Speed.** \autoref{tab:repeat} lists the time per cosmology. A repeated call is about a hundred times faster than a new instance and five times faster than `hankl`; on the CPU, however, the cost is then dominated by the power spectra from `CCL`. We therefore also implement the full model in `jax`: the @eisenstein_1998 transfer function, the $\sigma_8$ normalisation, and the growth factor and rate from the growth equation in $\ln a$, integrated with 64 fixed fourth-order Runge–Kutta steps from $a = 10^{-3}$. These agree with `CCL` to $5\times10^{-6}$ in $P_\mathrm{lin}$ and $10^{-5}$ in $f$, and the resulting $\xi_\ell$ agree with `CCL` and `update_integrand` to $2\times10^{-5}$. Power spectra and integrals together then take 0.2–0.4 ms per cosmology, a hundred times less than with `CCL` and either `pylevin` or `hankl`.
+
+| Method (per cosmology) | Time [ms] |
+|:--|--:|
+| *Integrals only (1440)* | |
+| new `pylevin` instance | 191 |
+| `hankl` | 9.3 |
+| `update_integrand` + repeated call | 1.8 |
+| matrix product $W\boldsymbol{f}$ (`jax`) | 0.68 |
+| *Power spectra and integrals* | |
+| `CCL` alone | 33 |
+| `CCL` + `hankl` | 34 |
+| `CCL` + `update_integrand` + repeated call | 30 |
+| `jax` model, one cosmology | 0.37 |
+| `jax` model, batch of 1000 cosmologies | 0.19 |
+
+: Time per cosmology for the 1440 integrals of $\xi_{0,2,4}$ at six redshifts, on an Apple M3 (eight threads for `pylevin`, `jax` on the CPU). \label{tab:repeat}
+
+**Inference.** As a mock measurement, we take the noiseless model at the fiducial parameters for $30 < s < 160$ Mpc (630 data points) with uncorrelated errors on $s^2\xi_\ell$ of 2% of the peak of $s^2\xi_0$ at each redshift, and sample $\Omega_\mathrm{c}$, $h$, $\sigma_8$, $n_\mathrm{s}$ and $b$ (flat priors on the box above, and $1 \le b \le 3$) with `emcee` [@foreman-mackey_2013]: 128 walkers, 5000 steps, the first 1000 discarded. With `vectorize=True`, each stretch move passes half of the walkers to a single batched evaluation of the `jax` model. The $6.4\times10^5$ likelihood evaluations take 184 s (0.29 ms each; autocorrelation times $\approx 50$ steps, acceptance fraction 0.55), where `CCL` with `update_integrand` would take 5.3 h and `CCL` with `hankl` 6.1 h. Since the model is differentiable, `jax.jacfwd` also gives the Fisher matrix, whose marginal errors agree with those of the chain to within 4%. Recomputing $\chi^2$ for 20 points of the chain with `CCL` and `update_integrand` changes it by at most 0.01, whereas with `hankl` it changes by up to 14, for $\chi^2$ between 0.2 and 13.6: at this precision, the accuracy of the FFTLog transform is not sufficient, whereas the stored rules of `pylevin` are.
+
 # Acknowledgements
 
 I would like to thank Andrina Nicola and Paul Rogozenski for their help fixing issues with the CCL non-Limber comparison.

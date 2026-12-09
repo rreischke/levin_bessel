@@ -679,6 +679,33 @@ pybind11::tuple pylevin::get_quadrature()
     return pybind11::make_tuple(x_array, weights_array, offsets_array);
 }
 
+// j_ell(z) and j_{ell+1}(z) by upward recurrence j_{n+1} = (2n + 1)/z j_n - j_{n-1} from j_0 and j_1, used (without
+// super_accurate) for 2 <= ell <= 406 and z > ell + 1. There gsl_sf_bessel_jl takes its continued-fraction branch,
+// whose number of steps grows with z (C_l integrals with k chi ~ 1e5 were ~25x slower at ell <= 406 than at
+// ell >= 407, where gsl switches to Olver's uniform asymptotics), and which is inaccurate for 120 <~ ell <= 406 at
+// large z (1e-5 in single-Bessel integrals, orders of magnitude in double-Bessel integrals with k_1 ~ k_2). For
+// n < z the recurrence is in the oscillatory regime, where it is stable, and costs O(ell). Everywhere else (ell < 2,
+// ell >= 407, z <= ell + 1) gsl is unchanged.
+bool pylevin::sph_bessel_upward(uint ell, double z, double &j_ell, double &j_ell_plus_1) const
+{
+    if (ell < 2 || ell > 406 || !(z > ell + 1.0))
+    {
+        return false;
+    }
+    const double s = std::sin(z), c = std::cos(z), inv_z = 1.0 / z;
+    double j_lower = s * inv_z;               // j_0
+    double j = (s * inv_z - c) * inv_z;      // j_1
+    for (uint n = 1; n < ell; n++)
+    {
+        const double j_next = (2 * n + 1) * inv_z * j - j_lower;
+        j_lower = j;
+        j = j_next;
+    }
+    j_ell = j;
+    j_ell_plus_1 = (2 * ell + 1) * inv_z * j - j_lower;
+    return true;
+}
+
 double pylevin::bessel(uint ell, double z) const
 {
     const bool spherical = type % 2 == 0;
@@ -686,7 +713,16 @@ double pylevin::bessel(uint ell, double z) const
     {
         return spherical ? boost::math::sph_bessel(ell, z) : boost::math::cyl_bessel_j(ell, z);
     }
-    return spherical ? gsl_sf_bessel_jl(ell, z) : gsl_sf_bessel_Jn(ell, z);
+    if (spherical)
+    {
+        double j_ell, j_ell_plus_1;
+        if (sph_bessel_upward(ell, z, j_ell, j_ell_plus_1))
+        {
+            return j_ell;
+        }
+        return gsl_sf_bessel_jl(ell, z);
+    }
+    return gsl_sf_bessel_Jn(ell, z);
 }
 
 double pylevin::w_component(double x, uint count, const double *k, const uint *ell, uint i) const
@@ -706,8 +742,14 @@ double pylevin::w_component(double x, uint count, const double *k, const uint *e
 void pylevin::fill_w(double x, uint count, const double *k, const uint *ell, double *w) const
 {
     double lower[3], upper[3];
+    const bool upward = type % 2 == 0 && !super_accurate;
     for (uint n = 0; n < count; n++)
     {
+        // one recurrence gives both orders; the ell + 1 order alone may fall outside its range (ell + 1 = 407)
+        if (upward && sph_bessel_upward(ell[n], x * k[n], lower[n], upper[n]))
+        {
+            continue;
+        }
         lower[n] = bessel(ell[n], x * k[n]);
         upper[n] = bessel(ell[n] + 1, x * k[n]);
     }

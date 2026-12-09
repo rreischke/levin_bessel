@@ -141,8 +141,11 @@ PYBIND11_MODULE(pylevin, m)
         any adaptive error estimate, choose it somewhat below the accuracy you
         need.
     super_accurate : bool
-        Bessel functions from boost (True) instead of gsl (False). gsl can fail
-        at high orders (above ~100). Importing pylevin turns gsl's error
+        Bessel functions from boost (True) instead of the default (False):
+        spherical orders 2 to 406 at arguments z > ell + 1 by upward
+        recurrence (fast and accurate there, where gsl is slow and, for
+        ell >~ 120, inaccurate), everything else from gsl. boost is about as
+        fast below ell = 407 and ~30x slower above. Importing pylevin turns gsl's error
         handler off (for every module in the process), which would abort
         where the Bessel functions underflow to zero.
     verbose : bool

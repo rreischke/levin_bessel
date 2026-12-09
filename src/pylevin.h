@@ -100,6 +100,7 @@ private:
   bool spline_coefficients_stale = false;
 
   double bessel(uint ell, double z) const;
+  bool sph_bessel_upward(uint ell, double z, double &j_ell, double &j_ell_plus_1) const;
   double w_component(double x, uint count, const double *k, const uint *ell, uint i) const;
   void fill_w(double x, uint count, const double *k, const uint *ell, double *w) const;
   template <typename AMatrix>
