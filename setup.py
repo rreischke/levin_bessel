@@ -6,7 +6,7 @@ import sysconfig
 
 from pybind11.setup_helpers import Pybind11Extension
 
-__version__ = "2.1.0"
+__version__ = "2.1.1"
 
 
 if (sys.platform[:6] == "darwin"
@@ -51,7 +51,9 @@ setup(
     description="Implementing the Levin method to calculate integrals over product of up to three Bessel functions",
     long_description=long_description,
     long_description_content_type='text/markdown',
-    license_files = ('LICENSE.txt'),
+    license_files=["LICENSE.txt"],
+    install_requires=["numpy"],
+    python_requires=">=3.8",
     ext_modules=ext_modules,
     zip_safe=False,
     headers=['src/pylevin.h'],
