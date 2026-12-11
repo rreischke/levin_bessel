@@ -3,7 +3,7 @@ Running the code
 
 This page summarises how to use ``levin``; all methods are described in the :doc:`../api`. The notebooks in the ``tutorial`` directory contain the full examples, with comparisons to other methods and plots:
 
-* `levin_tutorial.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_tutorial.ipynb>`_: integrals over one, two and three Bessel functions, updating the integrand, diagonal mode and shared integrands, exporting the quadrature rules, and integrating many integrand sets at once.
+* `levin_tutorial.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_tutorial.ipynb>`_: integrals over one, two and three Bessel functions and their derivatives, updating the integrand, diagonal mode and shared integrands, exporting the quadrature rules, and integrating many integrand sets at once.
 * `levin_cosmology_tutorial.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_cosmology_tutorial.ipynb>`_: repeated integrals across cosmologies, compared with new instances, ``hankl`` and the direct integral.
 * `levin_colab_gpu.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_colab_gpu.ipynb>`_ (`open in Colab <https://colab.research.google.com/github/rreischke/levin_bessel/blob/main/tutorial/levin_colab_gpu.ipynb>`__): ``jax`` on a GPU, the comparisons to ``hankl`` and ``CCL`` from the paper, and the angular power spectra of many narrow top-hat shells across cosmologies.
 * `levin_colab_cosmology_chain.ipynb <https://github.com/rreischke/levin_bessel/blob/main/tutorial/levin_colab_cosmology_chain.ipynb>`_ (`open in Colab <https://colab.research.google.com/github/rreischke/levin_bessel/blob/main/tutorial/levin_colab_cosmology_chain.ipynb>`__): the cosmology tutorial on a GPU, with the power spectrum in ``jax``, the comparison to ``hankl``, batches of cosmologies, and an ``emcee`` chain with all walkers evaluated together on the GPU, compared with a Fisher matrix from ``jax.jacfwd``.
@@ -94,6 +94,18 @@ With ``diagonal = True`` in the constructor, variable ``i`` only uses integrand 
 Like ``k`` and ``ell``, the indices must not change between calls.
 
 
+Derivatives of Bessel functions
+-------------------------------
+
+The optional ``derivative`` argument replaces a Bessel function by its first or second derivative with respect to its argument, :math:`j^{(d)}_\ell(kx)` with :math:`d = 0, 1, 2`. It takes one order per variable, shape ``(M)``, and for products of Bessel functions one per variable and Bessel function, shape ``(M, 2)`` or ``(M, 3)``. For example, the redshift-space distortion kernel :math:`-\int f(\chi)\, n(\chi)\, j_\ell''(k\chi)\,\mathrm{d}\chi` is
+
+.. code-block:: python
+
+    lp.levin_integrate_bessel_single(chi_min, chi_max, k, ell, result, derivative = np.full(len(k), 2))
+    result *= -1
+
+The derivatives are linear combinations :math:`j^{(d)}_\ell = r_0(z) j_\ell(z) + r_1(z) j_{\ell+1}(z)` of the two functions the method already uses (e.g. :math:`j_\ell'' = (\ell(\ell-1)/z^2 - 1) j_\ell + 2 j_{\ell+1}/z`), so a derivative costs about as much as the Bessel function itself, against three integrals for the identity :math:`j_\ell'' = a j_{\ell-2} + b j_\ell + c j_{\ell+2}`. Orders can differ between variables, and ``0`` everywhere is the same as no ``derivative``. Like ``k`` and ``ell``, the orders must not change between calls; the stored rules (``get_quadrature``) include them.
+
 Exporting the quadrature rules
 ------------------------------
 
@@ -137,5 +149,7 @@ Accuracy and solvers
 * ``super_accurate = True`` uses ``boost`` for the Bessel functions. By default, spherical Bessel functions of order 2 to 406 at arguments :math:`z > \ell + 1` come from upward recurrence, and everything else from ``gsl``. ``gsl`` is slow in that range, and for :math:`\ell \gtrsim 120` inaccurate (up to :math:`5\times10^{-5}` in single-Bessel integrals, orders of magnitude in double-Bessel integrals with :math:`k_1 \approx k_2`). ``boost`` is about as fast below :math:`\ell = 407` and about 30 times slower above.
 * ``store_first_call`` stores the quadrature rules in the first call (see `Repeated integrals`_); ``False`` stores them in the second.
 * ``max_ratio`` and ``non_oscillatory`` guard against wrong results on subintervals spanning many decades in ``x`` and on subintervals where the Bessel functions barely oscillate; ``0`` disables them.
+
+In non-diagonal mode, the integrands of one variable share the work that does not depend on them: their subintervals come from the same bisection tree, so the solution of the collocation system, the Bessel functions and the rule of a subinterval are computed once and reused by every integrand that reaches it: each subinterval solves the adjoint system once, after which the integral of every integrand is a dot product with its values at the nodes. The results are identical to integrating each integrand on its own, and several integrands per variable cost much less than separate instances (3 integrands about 1.7 times, 6 about 3 times the time of one, instead of 3 and 6). This applies when there are at least as many variables as integrands, the usual case.
 
 ``nthread`` in the constructor sets the number of OpenMP threads, which are used over the integrals and over the integrands in ``update_integrand``; by default it is ``omp_get_max_threads()`` (``OMP_NUM_THREADS`` if set, otherwise all cores). ``logx`` and ``logy`` default to ``False``, and every argument of ``set_levin`` has a default, so ``lp.set_levin(relative_accuracy_in=1e-5)`` changes only the accuracy.

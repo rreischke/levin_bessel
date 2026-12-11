@@ -7,6 +7,20 @@
 
 namespace
 {
+    // the OpenMP thread of the integral being computed, set once per integral (omp_get_thread_num is slow on macOS)
+    thread_local uint current_thread = 0;
+
+    // log and exp behind calls the optimiser cannot hoist out of their branches (see inhomogeneity)
+    [[gnu::noinline]] double log_not_speculated(double x)
+    {
+        return std::log(x);
+    }
+
+    [[gnu::noinline]] double exp_not_speculated(double x)
+    {
+        return std::exp(x);
+    }
+
     bool is_finite(double value)
     {
         std::uint64_t bits;
@@ -35,154 +49,6 @@ namespace
         {
             values[m] = 2.0 * x * values[m - 1] - values[m - 2];
             derivatives[m] = 2.0 * values[m - 1] + 2.0 * x * derivatives[m - 1] - derivatives[m - 2];
-        }
-    }
-
-    void fft_radix2(std::vector<std::complex<double>> &values, bool inverse)
-    {
-        const size_t count = values.size();
-        for (size_t i = 1, j = 0; i < count; ++i)
-        {
-            size_t bit = count >> 1;
-            for (; j & bit; bit >>= 1)
-            {
-                j ^= bit;
-            }
-            j ^= bit;
-            if (i < j)
-            {
-                std::swap(values[i], values[j]);
-            }
-        }
-
-        for (size_t length = 2; length <= count; length <<= 1)
-        {
-            const double angle = (inverse ? 2.0 : -2.0) * M_PI / length;
-            const std::complex<double> root(std::cos(angle), std::sin(angle));
-            for (size_t first = 0; first < count; first += length)
-            {
-                std::complex<double> factor(1.0, 0.0);
-                const size_t half = length / 2;
-                for (size_t j = 0; j < half; ++j)
-                {
-                    const std::complex<double> even = values[first + j];
-                    const std::complex<double> odd = values[first + j + half] * factor;
-                    values[first + j] = even + odd;
-                    values[first + j + half] = even - odd;
-                    factor *= root;
-                }
-            }
-            if (length == count)
-            {
-                break;
-            }
-        }
-
-        if (inverse)
-        {
-            const double scale = 1.0 / count;
-            for (std::complex<double> &value : values)
-            {
-                value *= scale;
-            }
-        }
-    }
-
-    void make_dct_plan(uint count, size_t &convolution_size,
-                       std::vector<std::complex<double>> &chirp,
-                       std::vector<std::complex<double>> &kernel_fft)
-    {
-        if (count < 2)
-        {
-            convolution_size = 0;
-            chirp.clear();
-            kernel_fft.clear();
-            return;
-        }
-        const size_t transform_size = 2 * static_cast<size_t>(count - 1);
-        size_t required_size = 2 * transform_size - 1;
-        convolution_size = 1;
-        while (convolution_size < required_size)
-        {
-            convolution_size <<= 1;
-        }
-        chirp.resize(transform_size);
-        kernel_fft.assign(convolution_size, std::complex<double>(0.0, 0.0));
-        for (size_t index = 0; index < transform_size; ++index)
-        {
-            const double phase = M_PI * static_cast<double>(index) * index / transform_size;
-            chirp[index] = std::complex<double>(std::cos(phase), -std::sin(phase));
-        }
-        for (int offset = -static_cast<int>(transform_size - 1);
-             offset <= static_cast<int>(transform_size - 1); ++offset)
-        {
-            const double phase = M_PI * static_cast<double>(offset) * offset / transform_size;
-            const std::complex<double> value(std::cos(phase), std::sin(phase));
-            const size_t index = (offset < 0)
-                                     ? convolution_size - static_cast<size_t>(-offset)
-                                     : static_cast<size_t>(offset);
-            kernel_fft[index] = value;
-        }
-        fft_radix2(kernel_fft, false);
-    }
-
-    void chebyshev_coefficients_from_lobatto_values(
-        const std::vector<double> &values, std::vector<double> &coefficients,
-        size_t convolution_size, const std::vector<std::complex<double>> &chirp,
-        const std::vector<std::complex<double>> &kernel_fft)
-    {
-        const uint count = static_cast<uint>(values.size());
-        coefficients.assign(count, 0.0);
-        if (count < 2)
-        {
-            if (count == 1)
-            {
-                coefficients[0] = values[0];
-            }
-            return;
-        }
-
-        const size_t degree = count - 1;
-        if (count <= 32 || convolution_size == 0 || chirp.size() != 2 * degree ||
-            kernel_fft.size() != convolution_size)
-        {
-            for (uint mode = 0; mode < count; ++mode)
-            {
-                double sum = 0.5 * values[0] +
-                             0.5 * values[degree] * ((mode % 2 == 0) ? 1.0 : -1.0);
-                for (uint node = 1; node < degree; ++node)
-                {
-                    sum += values[node] * std::cos(M_PI * mode * node / degree);
-                }
-                coefficients[mode] = (2.0 / degree) * sum *
-                                     ((mode == 0 || mode == degree) ? 0.5 : 1.0);
-            }
-            return;
-        }
-
-        const size_t transform_size = 2 * degree;
-        std::vector<std::complex<double>> work(convolution_size,
-                                               std::complex<double>(0.0, 0.0));
-        work[0] = values[0];
-        work[degree] = values[degree] * chirp[degree];
-        for (size_t node = 1; node < degree; ++node)
-        {
-            const std::complex<double> value = values[node] * chirp[node];
-            work[node] = value;
-            work[transform_size - node] = values[node] * chirp[transform_size - node];
-        }
-
-        fft_radix2(work, false);
-        for (size_t index = 0; index < convolution_size; ++index)
-        {
-            work[index] *= kernel_fft[index];
-        }
-        fft_radix2(work, true);
-        const double scale = 1.0 / degree;
-        for (uint mode = 0; mode < count; ++mode)
-        {
-            const double endpoint_scale = (mode == 0 || mode == degree) ? 0.5 : 1.0;
-            coefficients[mode] = (work[mode] * chirp[mode]).real() * scale * endpoint_scale;
         }
     }
 
@@ -274,13 +140,120 @@ namespace
         return moments;
     }
 
-    void solve_collocation(const gsl_matrix *LU, const gsl_permutation *P, const gsl_vector *F, gsl_vector *c)
+    template <uint N>
+    bool lu_decompose_n(double *a, uint n_runtime, uint *permutation)
     {
-        if (gsl_linalg_LU_solve(LU, P, F, c) != GSL_SUCCESS)
+        const uint n = N ? N : n_runtime;
+        bool regular = true;
+        for (uint i = 0; i < n; i++)
         {
-            gsl_vector_set_all(c, std::numeric_limits<double>::quiet_NaN());
+            permutation[i] = i;
+        }
+        for (uint k = 0; k < n; k++)
+        {
+            uint pivot = k;
+            double largest = std::abs(a[k * n + k]);
+            for (uint i = k + 1; i < n; i++)
+            {
+                const double value = std::abs(a[i * n + k]);
+                if (value > largest)
+                {
+                    largest = value;
+                    pivot = i;
+                }
+            }
+            if (!(largest > 0.0))
+            {
+                regular = false;
+                continue;
+            }
+            if (pivot != k)
+            {
+                std::swap_ranges(a + k * n, a + (k + 1) * n, a + pivot * n);
+                std::swap(permutation[k], permutation[pivot]);
+            }
+            const double *row_k = a + k * n;
+            for (uint i = k + 1; i < n; i++)
+            {
+                double *row_i = a + i * n;
+                const double factor = row_i[k] / row_k[k];
+                row_i[k] = factor;
+                if (factor == 0.0)
+                {
+                    continue;
+                }
+                for (uint j = k + 1; j < n; j++)
+                {
+                    row_i[j] -= factor * row_k[j];
+                }
+            }
+        }
+        return regular;
+    }
+
+    // solves a^T x = b 
+    template <uint N>
+    void lu_solve_transposed_n(const double *lu, uint n_runtime, const uint *permutation, bool regular, double *b, double *work)
+    {
+        const uint n = N ? N : n_runtime;
+        if (!regular)
+        {
+            std::fill(b, b + n, std::numeric_limits<double>::quiet_NaN());
+            return;
+        }
+        for (uint i = 0; i < n; i++)
+        {
+            const double *row = lu + i * n;
+            b[i] /= row[i];
+            for (uint j = i + 1; j < n; j++)
+            {
+                b[j] -= row[j] * b[i];
+            }
+        }
+        for (uint i = n; i-- > 0;)
+        {
+            const double *row = lu + i * n;
+            for (uint j = 0; j < i; j++)
+            {
+                b[j] -= row[j] * b[i];
+            }
+        }
+        for (uint i = 0; i < n; i++)
+        {
+            work[permutation[i]] = b[i];
+        }
+        std::copy(work, work + n, b);
+    }
+
+#define PYLEVIN_LU_DISPATCH(function, n, ...) \
+    switch (n)                                \
+    {                                         \
+    case 32:                                  \
+        return function<32>(__VA_ARGS__);     \
+    case 64:                                  \
+        return function<64>(__VA_ARGS__);     \
+    default:                                  \
+        return function<0>(__VA_ARGS__);      \
+    }
+
+    bool lu_decompose(double *a, uint n, uint *permutation)
+    {
+        switch (n)
+        {
+        case 8:
+            return lu_decompose_n<8>(a, n, permutation);
+        case 16:
+            return lu_decompose_n<16>(a, n, permutation);
+        default:
+            PYLEVIN_LU_DISPATCH(lu_decompose_n, n, a, n, permutation)
         }
     }
+
+    void lu_solve_transposed(const double *lu, uint n, const uint *permutation, bool regular, double *b, double *work)
+    {
+        PYLEVIN_LU_DISPATCH(lu_solve_transposed_n, n, lu, n, permutation, regular, b, work)
+    }
+#undef PYLEVIN_LU_DISPATCH
 
     std::vector<uint> bessel_orders(const pylevin::array_int &ell)
     {
@@ -392,28 +365,7 @@ pylevin::pylevin(uint type_in, const array_double &x, const array_double &integr
     set_levin(8, 32, 1e-3, false, false, 0.0);
 }
 
-pylevin::~pylevin()
-{
-    for (uint i_thread = 0; i_thread < N_thread_max; i_thread++)
-    {
-        if (F_stacked_set[i_thread])
-            gsl_vector_free(F_stacked_set[i_thread]);
-        if (F_stacked_set_half[i_thread])
-            gsl_vector_free(F_stacked_set_half[i_thread]);
-        if (ce_set[i_thread])
-            gsl_vector_free(ce_set[i_thread]);
-        if (ce_set_half[i_thread])
-            gsl_vector_free(ce_set_half[i_thread]);
-        if (matrix_G_set[i_thread])
-            gsl_matrix_free(matrix_G_set[i_thread]);
-        if (matrix_G_set_half[i_thread])
-            gsl_matrix_free(matrix_G_set_half[i_thread]);
-        if (P_set[i_thread])
-            gsl_permutation_free(P_set[i_thread]);
-        if (P_set_half[i_thread])
-            gsl_permutation_free(P_set_half[i_thread]);
-    }
-}
+pylevin::~pylevin() = default;
 
 void pylevin::set_levin(uint n_col_in, uint maximum_number_bisections_in, double relative_accuracy_in, bool super_accurate_in, bool verbose, double tol_abs_in, double max_ratio_in, double non_oscillatory_in, bool store_first_call_in)
 {
@@ -438,36 +390,8 @@ void pylevin::set_levin(uint n_col_in, uint maximum_number_bisections_in, double
     grid_nodes.clear();
     sample_weights.clear();
     system_of_equations_set = false;
-    if (!matrix_G_set.empty())
-    {
-        for (uint i_thread = 0; i_thread < matrix_G_set.size(); i_thread++)
-        {
-            if (F_stacked_set[i_thread])
-                gsl_vector_free(F_stacked_set[i_thread]);
-            if (F_stacked_set_half[i_thread])
-                gsl_vector_free(F_stacked_set_half[i_thread]);
-            if (ce_set[i_thread])
-                gsl_vector_free(ce_set[i_thread]);
-            if (ce_set_half[i_thread])
-                gsl_vector_free(ce_set_half[i_thread]);
-            if (matrix_G_set[i_thread])
-                gsl_matrix_free(matrix_G_set[i_thread]);
-            if (matrix_G_set_half[i_thread])
-                gsl_matrix_free(matrix_G_set_half[i_thread]);
-            if (P_set[i_thread])
-                gsl_permutation_free(P_set[i_thread]);
-            if (P_set_half[i_thread])
-                gsl_permutation_free(P_set_half[i_thread]);
-        }
-    }
-    F_stacked_set.resize(N_thread_max);
-    F_stacked_set_half.resize(N_thread_max);
-    ce_set.resize(N_thread_max);
-    ce_set_half.resize(N_thread_max);
-    matrix_G_set.resize(N_thread_max);
-    matrix_G_set_half.resize(N_thread_max);
-    P_set.resize(N_thread_max);
-    P_set_half.resize(N_thread_max);
+    lse_set.assign(N_thread_max, Collocation());
+    lse_set_half.assign(N_thread_max, Collocation());
     if (!x_j_set.empty())
     {
         x_j_set.clear();
@@ -477,8 +401,21 @@ void pylevin::set_levin(uint n_col_in, uint maximum_number_bisections_in, double
     x_j_set_half.resize(N_thread_max, std::vector<double>(n_col / 2));
     smooth_q = interpolatory_weights(n_col);
     smooth_q_half = interpolatory_weights(n_col / 2);
-    make_dct_plan(n_col, dct_fft_size, dct_chirp, dct_kernel_fft);
-    A_mat_set.assign(N_thread_max, std::vector<double>(d * d));
+    const uint degree = n_col - 1;
+    lobatto_cos.resize(n_col);
+    lobatto_sin.resize(n_col);
+    last_coefficient.resize(n_col);
+    second_last_coefficient.resize(n_col);
+    for (uint j = 0; j < n_col; j++)
+    {
+        const double theta = M_PI * j / degree;
+        lobatto_cos[j] = std::cos(theta);
+        lobatto_sin[j] = std::sin(theta);
+        // c_m = (2 / degree) sum_j'' f_j cos(pi m j / degree), halved for m = degree, and the end nodes halved
+        const double end = (j == 0 || j == degree) ? 0.5 : 1.0;
+        last_coefficient[j] = 2.0 / degree * 0.5 * end * ((j % 2 == 0) ? 1.0 : -1.0);
+        second_last_coefficient[j] = 2.0 / degree * end * ((j == 0) ? 1.0 : (j == degree) ? ((degree % 2 == 1) ? 1.0 : -1.0) : std::cos(M_PI * (degree - 1.0) * j / degree));
+    }
     basis_vals_set.assign(N_thread_max, std::vector<double>(static_cast<size_t>(n_col) * n_col));
     basis_prime_vals_set.assign(N_thread_max, std::vector<double>(static_cast<size_t>(n_col) * n_col));
     basis_vals_half_set.assign(N_thread_max, std::vector<double>(static_cast<size_t>(n_col / 2) * (n_col / 2)));
@@ -489,18 +426,21 @@ void pylevin::set_levin(uint n_col_in, uint maximum_number_bisections_in, double
 #pragma omp parallel for num_threads(N_thread_max) schedule(auto) if (N_thread_max > 1)
     for (uint i_thread = 0; i_thread < N_thread_max; i_thread++)
     {
-        F_stacked_set[i_thread] = gsl_vector_alloc(d * n_col);
-        F_stacked_set_half[i_thread] = gsl_vector_alloc(d * n_col / 2);
-        ce_set[i_thread] = gsl_vector_alloc(d * n_col);
-        ce_set_half[i_thread] = gsl_vector_alloc(d * n_col / 2);
-        matrix_G_set[i_thread] = gsl_matrix_alloc(d * n_col, d * n_col);
-        matrix_G_set_half[i_thread] = gsl_matrix_alloc(d * n_col / 2, d * n_col / 2);
-        P_set[i_thread] = gsl_permutation_alloc(d * n_col);
-        P_set_half[i_thread] = gsl_permutation_alloc(d * n_col / 2);
-        gsl_vector_set_zero(F_stacked_set[i_thread]);
-        gsl_vector_set_zero(F_stacked_set_half[i_thread]);
+        for (uint col : {n_col, n_col / 2})
+        {
+            Collocation &lse = collocation(col, i_thread);
+            const size_t n = static_cast<size_t>(d) * col;
+            lse.factor.LU.assign(n * n, 0.0);
+            lse.factor.E.assign(static_cast<size_t>(d) * d * col, 0.0);
+            lse.factor.permutation.assign(n, 0);
+            lse.F.assign(n, 0.0);
+            lse.ce.assign(n, 0.0);
+            lse.work.assign(n, 0.0);
+        }
         setNodes_cheby(i_thread);
     }
+    nodal_tables = make_nodal_tables(x_j_set[0]);
+    nodal_tables_half = make_nodal_tables(x_j_set_half[0]);
 }
 
 void pylevin::init_splines(const array_double &x_in, const array_double &integrand_in, bool logx, bool logy)
@@ -546,6 +486,7 @@ void pylevin::init_splines(const array_double &x_in, const array_double &integra
             sample_weights.clear();
             x_integrand = std::move(x);
             factor_spline_grid();
+            find_uniform_grid();
         }
         x_input.assign(x_in.data(), x_in.data() + x_in.size());
     }
@@ -679,13 +620,6 @@ pybind11::tuple pylevin::get_quadrature()
     return pybind11::make_tuple(x_array, weights_array, offsets_array);
 }
 
-// j_ell(z) and j_{ell+1}(z) by upward recurrence j_{n+1} = (2n + 1)/z j_n - j_{n-1} from j_0 and j_1, used (without
-// super_accurate) for 2 <= ell <= 406 and z > ell + 1. There gsl_sf_bessel_jl takes its continued-fraction branch,
-// whose number of steps grows with z (C_l integrals with k chi ~ 1e5 were ~25x slower at ell <= 406 than at
-// ell >= 407, where gsl switches to Olver's uniform asymptotics), and which is inaccurate for 120 <~ ell <= 406 at
-// large z (1e-5 in single-Bessel integrals, orders of magnitude in double-Bessel integrals with k_1 ~ k_2). For
-// n < z the recurrence is in the oscillatory regime, where it is stable, and costs O(ell). Everywhere else (ell < 2,
-// ell >= 407, z <= ell + 1) gsl is unchanged.
 bool pylevin::sph_bessel_upward(uint ell, double z, double &j_ell, double &j_ell_plus_1) const
 {
     if (ell < 2 || ell > 406 || !(z > ell + 1.0))
@@ -739,13 +673,35 @@ double pylevin::w_component(double x, uint count, const double *k, const uint *e
     return product;
 }
 
+void pylevin::endpoint_w(double x, uint count, const double *k, const uint *ell, double *w, uint tid)
+{
+    ThreadState &state = thread_state[tid];
+    if (state.w_call != call_counter || state.w_variable != state.variable)
+    {
+        state.w_call = call_counter;
+        state.w_variable = state.variable;
+        state.w_x.clear();
+        state.w_values.clear();
+    }
+    for (size_t i = state.w_x.size(); i-- > 0;)
+    {
+        if (state.w_x[i] == x)
+        {
+            std::copy(state.w_values.begin() + i * d, state.w_values.begin() + (i + 1) * d, w);
+            return;
+        }
+    }
+    fill_w(x, count, k, ell, w);
+    state.w_x.push_back(x);
+    state.w_values.insert(state.w_values.end(), w, w + d);
+}
+
 void pylevin::fill_w(double x, uint count, const double *k, const uint *ell, double *w) const
 {
     double lower[3], upper[3];
     const bool upward = type % 2 == 0 && !super_accurate;
     for (uint n = 0; n < count; n++)
     {
-        // one recurrence gives both orders; the ell + 1 order alone may fall outside its range (ell + 1 = 407)
         if (upward && sph_bessel_upward(ell[n], x * k[n], lower[n], upper[n]))
         {
             continue;
@@ -1172,7 +1128,7 @@ double pylevin::inhomogeneity(double x, uint i_integrand, uint tid)
 {
     if (is_x_log)
     {
-        x = log(x);
+        x = log_not_speculated(x);
     }
     if (!(x >= x_integrand.front() && x <= x_integrand.back()))
     {
@@ -1183,7 +1139,24 @@ double pylevin::inhomogeneity(double x, uint i_integrand, uint tid)
     const std::array<double, 4> &c = spline_coefficients[i_integrand][segment];
     const double t = x - x_integrand[segment];
     const double result = c[0] + t * (c[1] + t * (c[2] + t * c[3]));
-    return is_y_log[i_integrand] ? exp(result) : result;
+    if (is_y_log[i_integrand])
+    {
+        return exp_not_speculated(result);
+    }
+    return result;
+}
+
+void pylevin::find_uniform_grid()
+{
+    // equally spaced x (or log x): segment_of finds the segment from its index instead of a binary search
+    const size_t n = x_integrand.size();
+    const double h = (x_integrand.back() - x_integrand.front()) / (n - 1);
+    uniform_grid = true;
+    for (size_t i = 1; i < n && uniform_grid; i++)
+    {
+        uniform_grid = std::abs(x_integrand[i] - x_integrand[i - 1] - h) <= 1e-6 * h;
+    }
+    grid_inverse_h = 1.0 / h;
 }
 
 uint pylevin::segment_of(double x, uint guess) const
@@ -1192,47 +1165,337 @@ uint pylevin::segment_of(double x, uint guess) const
     {
         return guess;
     }
+    if (uniform_grid)
+    {
+        const uint last = x_integrand.size() - 2;
+        uint s = static_cast<uint>(std::min(std::max((x - x_integrand.front()) * grid_inverse_h, 0.0), static_cast<double>(last)));
+        while (s > 0 && x < x_integrand[s])
+        {
+            s--;
+        }
+        while (s < last && x >= x_integrand[s + 1])
+        {
+            s++;
+        }
+        return s;
+    }
     const uint upper = std::upper_bound(x_integrand.begin(), x_integrand.end(), x) - x_integrand.begin();
     return std::min<uint>(upper - 1, x_integrand.size() - 2);
 }
 
-template <typename AMatrix>
-void pylevin::solve_LSE(double A, double B, uint col, uint i_integrand, const AMatrix &a_matrix)
+void pylevin::set_F(double *F_stacked, uint j, uint col, double half_BA, double x, uint i_integrand, uint tid, const DerivSpec *spec)
 {
-    uint tid = omp_get_thread_num();
-    gsl_matrix *matrix_G = (col == n_col) ? matrix_G_set[tid] : matrix_G_set_half[tid];
-    gsl_matrix_set_zero(matrix_G);
+    if (spec)
+    {
+        double c[8];
+        derivative_coefficients(x, *spec, c);
+        const double f = half_BA * inhomogeneity(x, i_integrand, tid);
+        for (uint i = 0; i < d; i++)
+            F_stacked[i * col + j] = c[i] * f;
+    }
+    else
+    {
+        F_stacked[j] = half_BA * inhomogeneity(x, i_integrand, tid);
+    }
+}
+
+void pylevin::fill_F(double A, double B, uint col, uint i_integrand, const DerivSpec *spec)
+{
+    const uint tid = current_thread;
     const double half_BA = (B - A) / 2.0;
     const std::vector<double> &x_j = (col == n_col) ? x_j_set[tid] : x_j_set_half[tid];
-    gsl_vector *F_stacked = (col == n_col) ? F_stacked_set[tid] : F_stacked_set_half[tid];
+    Collocation &lse = collocation(col, tid);
+    for (uint j = 0; j < col; j++)
+    {
+        set_F(lse.F.data(), j, col, half_BA, map_y_to_x(x_j[j], A, B), i_integrand, tid, spec);
+    }
+}
+
+pylevin::NodalTables pylevin::make_nodal_tables(const std::vector<double> &y)
+{
+    const uint col = y.size();
+    std::vector<double> w(col, 1.0);
+    for (uint j = 0; j < col; j++)
+        for (uint m = 0; m < col; m++)
+            if (m != j)
+                w[j] /= y[j] - y[m];
+    NodalTables tables;
+    tables.D.assign(static_cast<size_t>(col) * col, 0.0);
+    for (uint j = 0; j < col; j++)
+    {
+        double diagonal = 0.0;
+        for (uint m = 0; m < col; m++)
+        {
+            if (m == j)
+                continue;
+            tables.D[j * col + m] = w[m] / w[j] / (y[j] - y[m]);
+            diagonal -= tables.D[j * col + m];
+        }
+        tables.D[j * col + j] = diagonal;
+    }
+    tables.D2.assign(static_cast<size_t>(col) * col, 0.0);
+    for (uint j = 0; j < col; j++)
+        for (uint c = 0; c < col; c++)
+            for (uint m = 0; m < col; m++)
+                tables.D2[j * col + m] += tables.D[j * col + c] * tables.D[c * col + m];
+    auto end_weights = [&](double end)
+    {
+        std::vector<double> weights(col, 0.0);
+        for (uint j = 0; j < col; j++)
+        {
+            if (y[j] == end)
+            {
+                weights[j] = 1.0;
+                return weights;
+            }
+        }
+        double sum = 0.0;
+        for (uint j = 0; j < col; j++)
+        {
+            weights[j] = w[j] / (end - y[j]);
+            sum += weights[j];
+        }
+        for (double &weight : weights)
+            weight /= sum;
+        return weights;
+    };
+    tables.end_B = end_weights(1.0);
+    tables.end_A = end_weights(-1.0);
+    return tables;
+}
+
+bool pylevin::split_collocation(Factor &factor, uint col, const double *k) const
+{
+    const std::vector<double> &E = factor.E;
+    const uint count = (d == 2) ? 1 : (d == 4) ? 2 : 3;
+    const uint *mask = raised_orders[count - 1];
+    uint component[8];
+    for (uint i = 0; i < d; i++)
+        component[mask[i]] = i;
+    for (uint n = count; n-- > 0;)
+    {
+        const uint bit = 1u << n;
+        bool separated = true;
+        for (uint signs = 0; signs < (1u << count); signs++)
+        {
+            double omega = 0.0;
+            for (uint m = 0; m < count; m++)
+                if (m != n)
+                    omega += (signs & (1u << m)) ? -k[m] : k[m];
+            separated = separated && std::abs(k[n] * k[n] - omega * omega) >= 0.1 * k[n] * k[n];
+        }
+        if (count > 1 && !separated)
+            continue;
+        uint *upper = factor.upper, *lower = factor.lower;
+        for (uint i = 0, a = 0; i < d; i++)
+        {
+            if (!(mask[i] & bit))
+            {
+                upper[a] = i;
+                lower[a++] = component[mask[i] | bit];
+            }
+        }
+        const double beta = E[(upper[0] * d + lower[0]) * col], gamma = E[(lower[0] * d + upper[0]) * col];
+        bool coupled = std::abs(beta * gamma) >= 1.0;
+        for (uint a = 0; a < d / 2 && coupled; a++)
+        {
+            for (uint b = 0; b < d / 2 && coupled; b++)
+            {
+                for (uint j = 0; j < col && coupled; j++)
+                {
+                    coupled = E[(upper[a] * d + lower[b]) * col + j] == ((a == b) ? beta : 0.0) &&
+                              E[(lower[a] * d + upper[b]) * col + j] == ((a == b) ? gamma : 0.0);
+                }
+            }
+        }
+        if (coupled)
+        {
+            factor.beta = beta;
+            factor.gamma = gamma;
+            return true;
+        }
+    }
+    return false;
+}
+
+void pylevin::solve_collocation_transposed(const Factor &factor, uint col, const double *wA, const double *wB, double *v, double *work) const
+{
+    if (!factor.blocked)
+    {
+        for (uint i = 0; i < d; i++)
+        {
+            for (uint m = 0; m < col; m++)
+            {
+                v[i * col + m] = wB[i] - ((m % 2 == 0) ? wA[i] : -wA[i]);
+            }
+        }
+        lu_solve_transposed(factor.LU.data(), d * col, factor.permutation.data(), factor.regular, v, work);
+        return;
+    }
+    const NodalTables &tables = nodal(col);
+    const std::vector<double> &E = factor.E;
+    const uint half = d / 2, size = half * col;
+    const double beta = factor.beta;
+    const uint *upper = factor.upper, *lower = factor.lower;
+    auto rho = [&](uint i, uint j)
+    { return wB[i] * tables.end_B[j] - wA[i] * tables.end_A[j]; };
+    double *z = work;
+    for (uint b = 0; b < half; b++)
+    {
+        const uint lower_b = lower[b];
+        for (uint m = 0; m < col; m++)
+        {
+            double P_1rho_2 = 0.0;
+            for (uint j = 0; j < col; j++)
+                P_1rho_2 += tables.D[j * col + m] * rho(lower_b, j);
+            for (uint a = 0; a < half; a++)
+                P_1rho_2 += E[(upper[a] * d + upper[b]) * col + m] * rho(lower[a], m);
+            z[b * col + m] = rho(upper[b], m) - P_1rho_2 / beta;
+        }
+    }
+    lu_solve_transposed(factor.LU.data(), size, factor.permutation.data(), factor.regular, z, work + size);
+    for (uint b = 0; b < half; b++)
+    {
+        const uint lower_b = lower[b];
+        for (uint m = 0; m < col; m++)
+        {
+            double P_2z = 0.0;
+            for (uint j = 0; j < col; j++)
+                P_2z += tables.D[j * col + m] * z[b * col + j];
+            for (uint a = 0; a < half; a++)
+                P_2z += E[(lower[a] * d + lower_b) * col + m] * z[a * col + m];
+            v[lower_b * col + m] = beta * z[b * col + m];
+            v[upper[b] * col + m] = rho(lower_b, m) / beta - P_2z;
+        }
+    }
+}
+
+pylevin::SharedPiece *pylevin::shared_piece(double A, double B, uint col)
+{
+    if (!share_pieces)
+    {
+        return nullptr;
+    }
+    ThreadState &state = thread_state[current_thread];
+    if (state.shared_call != call_counter || state.shared_variable != state.variable)
+    {
+        state.shared_call = call_counter;
+        state.shared_variable = state.variable;
+        state.shared_used = 0;
+        state.shared_hint = 0;
+    }
+    const uint n = state.shared_used;
+    for (uint t = 0; t < ((state.integrand == 0) ? 0 : n); t++)
+    {
+        uint i = state.shared_hint + t;
+        if (i >= n)
+            i -= n;
+        SharedPiece &piece = state.shared[i];
+        if (piece.A == A && piece.B == B && piece.col == col)
+        {
+            state.shared_hint = (i + 1 < n) ? i + 1 : 0;
+            return &piece;
+        }
+    }
+    if (state.shared.size() == n)
+    {
+        state.shared.emplace_back();
+    }
+    SharedPiece &piece = state.shared[n];
+    piece.A = A;
+    piece.B = B;
+    piece.col = col;
+    piece.smooth = piece.has_lse = piece.has_weights = piece.has_envelope = false;
+    state.shared_used = n + 1;
+    return &piece;
+}
+
+template <typename AMatrix>
+void pylevin::factor_LSE(double A, double B, uint col, uint i_integrand, const double *k, const AMatrix &a_matrix, const DerivSpec *spec)
+{
+    uint tid = current_thread;
+    Collocation &lse = collocation(col, tid);
+    const uint n = d * col;
+    const double half_BA = (B - A) / 2.0;
+    const std::vector<double> &x_j = (col == n_col) ? x_j_set[tid] : x_j_set_half[tid];
     const std::vector<double> &basis_vals = (col == n_col) ? basis_vals_set[tid] : basis_vals_half_set[tid];
     const std::vector<double> &basis_prime_vals = (col == n_col) ? basis_prime_vals_set[tid] : basis_prime_vals_half_set[tid];
-    std::vector<double> &A_mat = A_mat_set[tid];
+    Factor &factor = lse.factor;
+    std::vector<double> &E = factor.E;
     for (uint j = 0; j < col; j++)
     {
         const double x = map_y_to_x(x_j[j], A, B);
-        gsl_vector_set(F_stacked, j, half_BA * inhomogeneity(x, i_integrand, tid));
-        const uint basis_offset = j * col;
+        set_F(lse.F.data(), j, col, half_BA, x, i_integrand, tid, spec);
         for (uint i = 0; i < d; i++)
             for (uint q = 0; q < d; q++)
-                A_mat[q * d + i] = a_matrix(q, i, x);
-        for (uint i = 0; i < d; i++)
-            for (uint q = 0; q < d; q++)
+                E[(i * d + q) * col + j] = half_BA * a_matrix(q, i, x);
+    }
+    factor.blocked = split_collocation(factor, col, k);
+    if (factor.blocked)
+    {
+        const NodalTables &tables = nodal(col);
+        const uint half = d / 2, size = half * col;
+        const uint *upper = factor.upper, *lower = factor.lower;
+        const double beta_gamma = factor.beta * factor.gamma;
+        double *S = factor.LU.data();
+        for (uint a = 0; a < half; a++)
+        {
+            const uint lower_a = lower[a];
+            for (uint b = 0; b < half; b++)
             {
-                double A_qi = half_BA * A_mat[q * d + i];
-                for (uint m = 0; m < col; m++)
+                const double *E_1 = &E[(upper[a] * d + upper[b]) * col];
+                const double *E_2 = &E[(lower_a * d + lower[b]) * col];
+                for (uint j = 0; j < col; j++)
                 {
-                    double LSE_coeff = A_qi * basis_vals[basis_offset + m];
-                    if (q == i)
-                        LSE_coeff += basis_prime_vals[basis_offset + m];
-                    gsl_matrix_set(matrix_G, i * col + j, q * col + m, LSE_coeff);
+                    double *row = S + static_cast<size_t>(a * col + j) * size + b * col;
+                    const double *D_j = tables.D.data() + j * col;
+                    const double *D2_j = tables.D2.data() + j * col;
+                    for (uint m = 0; m < col; m++)
+                        row[m] = -D_j[m] * (E_1[m] + E_2[j]);
+                    if (a == b)
+                    {
+                        for (uint m = 0; m < col; m++)
+                            row[m] -= D2_j[m];
+                        row[j] += beta_gamma;
+                    }
+                    double diagonal = 0.0;
+                    for (uint c = 0; c < half; c++)
+                        diagonal += E[(lower_a * d + lower[c]) * col + j] * E[(upper[c] * d + upper[b]) * col + j];
+                    row[j] -= diagonal;
                 }
             }
+        }
+        factor.regular = lu_decompose(S, size, factor.permutation.data());
     }
-    int s;
-    gsl_permutation *P = (col == n_col) ? P_set[tid] : P_set_half[tid];
-    gsl_linalg_LU_decomp(matrix_G, P, &s);
-    solve_collocation(matrix_G, P, F_stacked, (col == n_col) ? ce_set[tid] : ce_set_half[tid]);
+    else
+    {
+        for (uint j = 0; j < col; j++)
+        {
+            const double *basis = basis_vals.data() + j * col;
+            const double *basis_prime = basis_prime_vals.data() + j * col;
+            for (uint i = 0; i < d; i++)
+            {
+                // row i col + j of G: the block q holds half_BA A_qi T_m(x_j), plus T_m'(x_j) on the diagonal block
+                double *row = factor.LU.data() + static_cast<size_t>(i * col + j) * n;
+                for (uint q = 0; q < d; q++)
+                {
+                    const double A_qi = E[(i * d + q) * col + j];
+                    double *block = row + q * col;
+                    if (q == i)
+                    {
+                        for (uint m = 0; m < col; m++)
+                            block[m] = A_qi * basis[m] + basis_prime[m];
+                    }
+                    else
+                    {
+                        for (uint m = 0; m < col; m++)
+                            block[m] = A_qi * basis[m];
+                    }
+                }
+            }
+        }
+        factor.regular = lu_decompose(factor.LU.data(), n, factor.permutation.data());
+    }
 }
 
 template <typename AMatrix>
@@ -1248,33 +1511,75 @@ double pylevin::integrate_levin(double A, double B, uint col, uint i_integrand, 
     {
         k_sum += k[n];
     }
+    DerivSpec spec;
+    const bool deriv = derivative_spec(count, k, ell, spec);
+    uint tid = current_thread;
+    SharedPiece *shared = shared_piece(A, B, col);
     if (is_non_oscillatory(A, B, k_sum))
     {
-        return smooth_integral(A, B, col, i_integrand, [&](double x)
-                               { return w_component(x, count, k, ell, 0); }, storing_weights(col));
-    }
-    uint tid = omp_get_thread_num();
-    double result = 0.0;
-    solve_LSE(A, B, col, i_integrand, a_matrix);
-    double *wA = wA_set[tid].data();
-    double *wB = wB_set[tid].data();
-    fill_w(A, count, k, ell, wA);
-    fill_w(B, count, k, ell, wB);
-    gsl_vector *ce = (col == n_col) ? ce_set[tid] : ce_set_half[tid];
-    for (uint i = 0; i < d; i++)
-    {
-        double p_at_B = 0.0, p_at_A = 0.0;
-        for (uint m = 0; m < col; m++)
+        std::vector<double> &w0 = shared ? shared->w0 : thread_state[tid].w0;
+        if (!shared || !shared->smooth)
         {
-            double cm = gsl_vector_get(ce, i * col + m);
-            p_at_B += cm;
-            p_at_A += (m % 2 == 0) ? cm : -cm;
+            const std::vector<double> &nodes = (col == n_col) ? x_j_set[tid] : x_j_set_half[tid];
+            w0.resize(col);
+            for (uint j = 0; j < col; j++)
+            {
+                const double x = map_y_to_x(nodes[j], A, B);
+                w0[j] = deriv ? derivative_value(x, spec) : w_component(x, count, k, ell, 0);
+            }
+            if (shared)
+                shared->smooth = true;
         }
-        result += p_at_B * wB[i] - p_at_A * wA[i];
+        return smooth_integral(A, B, col, i_integrand, w0.data(), storing_weights(col));
+    }
+    const double *v;
+    if (shared && shared->has_lse)
+    {
+        fill_F(A, B, col, i_integrand, deriv ? &spec : nullptr);
+        v = shared->adjoint.data();
+    }
+    else
+    {
+        factor_LSE(A, B, col, i_integrand, k, a_matrix, deriv ? &spec : nullptr);
+        double *wA = wA_set[tid].data(), *wB = wB_set[tid].data();
+        endpoint_w(A, count, k, ell, wA, tid);
+        endpoint_w(B, count, k, ell, wB, tid);
+        Collocation &lse = collocation(col, tid);
+        solve_collocation_transposed(lse.factor, col, wA, wB, lse.ce.data(), lse.work.data());
+        v = lse.ce.data();
+        if (shared)
+        {
+            shared->adjoint.assign(v, v + d * col);
+            shared->has_lse = true;
+        }
+    }
+    std::vector<double> &F = collocation(col, tid).F;
+    // calls without derivatives set component 0 only and rely on the others being zero
+    const uint n_F = deriv ? d * col : col;
+    double result = 0.0;
+    for (uint a = 0; a < n_F; a++)
+    {
+        result += v[a] * F[a];
+    }
+    if (deriv)
+    {
+        std::fill(F.begin() + col, F.end(), 0.0);
     }
     if (storing_weights(col))
     {
-        store_levin_weights(A, B, i_integrand, wA, wB);
+        if (shared && shared->has_weights)
+        {
+            weights_target(i_integrand, tid) = shared->weights;
+        }
+        else
+        {
+            store_levin_weights(A, B, i_integrand, v, deriv ? &spec : nullptr);
+            if (shared)
+            {
+                shared->weights = weights_target(i_integrand, tid);
+                shared->has_weights = true;
+            }
+        }
     }
     return result;
 }
@@ -1301,9 +1606,8 @@ double pylevin::integrate_triple(double A, double B, uint col, uint i_integrand,
                            { return A_matrix_triple(q, i, x, k_1, k_2, k_3, ell_1, ell_2, ell_3); });
 }
 
-double pylevin::integrate_lse_set(uint i_integrand)
+double pylevin::integrate_lse_set(uint i_integrand, uint tid)
 {
-    uint tid = omp_get_thread_num();
     const uint p = precomp_index(i_integrand, tid);
     double result = 0.0;
     if (!sample_weights.empty() && !is_y_log[i_integrand])
@@ -1378,19 +1682,33 @@ uint pylevin::precomp_index(uint i_integrand, uint tid) const
 
 double pylevin::unresolved_error(double A, double B, uint i_integrand, const std::function<double(double)> &envelope)
 {
-    const uint tid = omp_get_thread_num();
-    std::vector<double> values(n_col), coefficients;
-    double envelope_integral = 0.0;
+    const uint tid = current_thread;
+    SharedPiece *shared = shared_piece(A, B, std::numeric_limits<uint>::max());
+    const bool new_envelope = !shared || !shared->has_envelope;
+    double envelope_integral = 0.0, last = 0.0, second_last = 0.0;
     for (uint j = 0; j < n_col; j++)
     {
-        const double theta = M_PI * j / (n_col - 1);
-        const double x = map_y_to_x(std::cos(theta), A, B);
-        values[j] = inhomogeneity(x, i_integrand, tid);
-        envelope_integral += std::sin(theta) * envelope(x);
+        const double x = map_y_to_x(lobatto_cos[j], A, B);
+        const double value = inhomogeneity(x, i_integrand, tid);
+        last += last_coefficient[j] * value;
+        second_last += second_last_coefficient[j] * value;
+        if (new_envelope)
+            envelope_integral += lobatto_sin[j] * envelope(x);
     }
-    envelope_integral *= (B - A) / 2.0 * M_PI / (n_col - 1);
-    chebyshev_coefficients_from_lobatto_values(values, coefficients, dct_fft_size, dct_chirp, dct_kernel_fft);
-    return 2.0 * (std::abs(coefficients[n_col - 1]) + std::abs(coefficients[n_col - 2])) * envelope_integral;
+    if (new_envelope)
+    {
+        envelope_integral *= (B - A) / 2.0 * M_PI / (n_col - 1);
+        if (shared)
+        {
+            shared->envelope_integral = envelope_integral;
+            shared->has_envelope = true;
+        }
+    }
+    else
+    {
+        envelope_integral = shared->envelope_integral;
+    }
+    return 2.0 * (std::abs(last) + std::abs(second_last)) * envelope_integral;
 }
 
 bool pylevin::is_non_oscillatory(double A, double B, double k_sum) const
@@ -1398,9 +1716,9 @@ bool pylevin::is_non_oscillatory(double A, double B, double k_sum) const
     return A == 0.0 || (non_oscillatory > 0.0 && k_sum * (B - A) < non_oscillatory);
 }
 
-double pylevin::smooth_integral(double A, double B, uint col, uint i_integrand, const std::function<double(double)> &w0, bool store)
+double pylevin::smooth_integral(double A, double B, uint col, uint i_integrand, const double *w0, bool store)
 {
-    const uint tid = omp_get_thread_num();
+    const uint tid = current_thread;
     const std::vector<double> &nodes = (col == n_col) ? x_j_set[tid] : x_j_set_half[tid];
     const std::vector<double> &q = (col == n_col) ? smooth_q : smooth_q_half;
     const double half_BA = (B - A) / 2.0;
@@ -1414,7 +1732,7 @@ double pylevin::smooth_integral(double A, double B, uint col, uint i_integrand, 
     for (uint j = 0; j < col; j++)
     {
         const double x = map_y_to_x(nodes[j], A, B);
-        const double weight = half_BA * q[j] * w0(x);
+        const double weight = half_BA * q[j] * w0[j];
         if (stored)
         {
             (*stored)[j] = weight;
@@ -1442,26 +1760,28 @@ std::vector<double> &pylevin::weights_target(uint i_integrand, uint tid)
     return weights_precomp[precomp_index(i_integrand, tid)][thread_state[tid].piece];
 }
 
-void pylevin::store_levin_weights(double A, double B, uint i_integrand, const double *wA, const double *wB)
+void pylevin::store_levin_weights(double A, double B, uint i_integrand, const double *v, const DerivSpec *spec)
 {
-    uint tid = omp_get_thread_num();
-    gsl_vector *v = ce_set[tid];
-    for (uint i = 0; i < d; i++)
-    {
-        for (uint m = 0; m < n_col; m++)
-        {
-            gsl_vector_set(v, i * n_col + m, wB[i] - ((m % 2 == 0) ? wA[i] : -wA[i]));
-        }
-    }
-    gsl_blas_dtrsv(CblasUpper, CblasTrans, CblasNonUnit, matrix_G_set[tid], v);
-    gsl_blas_dtrsv(CblasLower, CblasTrans, CblasUnit, matrix_G_set[tid], v);
-    gsl_permute_vector_inverse(P_set[tid], v);
+    uint tid = current_thread;
     const double half_BA = (B - A) / 2.0;
     std::vector<double> &weights = weights_target(i_integrand, tid);
     weights.resize(n_col);
+    if (spec)
+    {
+        double c[8];
+        for (uint j = 0; j < n_col; j++)
+        {
+            derivative_coefficients(map_y_to_x(x_j_set[tid][j], A, B), *spec, c);
+            double sum = 0.0;
+            for (uint i = 0; i < d; i++)
+                sum += c[i] * v[i * n_col + j];
+            weights[j] = half_BA * sum;
+        }
+        return;
+    }
     for (uint j = 0; j < n_col; j++)
     {
-        weights[j] = half_BA * gsl_vector_get(v, j);
+        weights[j] = half_BA * v[j];
     }
 }
 
@@ -1521,11 +1841,22 @@ void pylevin::build_grid_tables(bool fold_samples)
     sample_weights.assign(bisection.size(), SampleWeights());
 #pragma omp parallel num_threads(N_thread_max)
     {
-        std::vector<double> g_y(x_integrand.size()), g_s(x_integrand.size()), g_m(x_integrand.size() - 1);
+        const uint n = x_integrand.size();
+        std::vector<double> g_y(n * fold_block, 0.0), g_s(n * fold_block, 0.0), g_m((n - 1) * fold_block, 0.0);
+        const std::vector<SplineMoment> *moments[fold_block];
+        SampleWeights *rows[fold_block];
+        const uint n_block = (bisection.size() + fold_block - 1) / fold_block;
 #pragma omp for schedule(auto)
-        for (uint p = 0; p < bisection.size(); p++)
+        for (uint block = 0; block < n_block; block++)
         {
-            fold_spline_moments(spline_moments[p], sample_weights[p], g_y, g_s, g_m);
+            const uint p_0 = block * fold_block;
+            const uint count = std::min<uint>(fold_block, bisection.size() - p_0);
+            for (uint b = 0; b < count; b++)
+            {
+                moments[b] = &spline_moments[p_0 + b];
+                rows[b] = &sample_weights[p_0 + b];
+            }
+            fold_spline_moments(moments, rows, count, g_y, g_s, g_m);
         }
     }
     size_t sample_total = 0, moment_total = 0;
@@ -1545,62 +1876,119 @@ void pylevin::build_grid_tables(bool fold_samples)
     }
 }
 
-void pylevin::fold_spline_moments(const std::vector<SplineMoment> &moments, SampleWeights &row, std::vector<double> &g_y,
-                                  std::vector<double> &g_s, std::vector<double> &g_m) const
+void pylevin::fold_spline_moments(const std::vector<SplineMoment> *const *moments, SampleWeights *const *rows, uint count,
+                                  std::vector<double> &g_y, std::vector<double> &g_s, std::vector<double> &g_m) const
 {
+    constexpr uint L = fold_block;
     const std::vector<double> &x = x_integrand;
     const std::vector<double> &h = spline_h;
     const std::vector<double> &inverse_h = spline_inverse_h;
     const uint n = x.size();
-    row.weight.clear();
-    if (moments.empty())
+    constexpr uint margin = 64;
+    uint first = n, low = n, high = 0;
+    uint start[L], stop[L];
+    for (uint b = 0; b < count; b++)
+    {
+        rows[b]->weight.clear();
+        stop[b] = 0;
+        if (moments[b]->empty())
+        {
+            continue;
+        }
+        uint lane_first = n, lane_last = 0;
+        for (const SplineMoment &entry : *moments[b])
+        {
+            const uint i = entry.segment;
+            const double ih = inverse_h[i];
+            g_y[i * L + b] += entry.moment[0];
+            g_s[i * L + b] += entry.moment[1] - 2.0 * ih * entry.moment[2] + ih * ih * entry.moment[3];
+            g_s[(i + 1) * L + b] += -ih * entry.moment[2] + ih * ih * entry.moment[3];
+            g_m[i * L + b] += 3.0 * ih * entry.moment[2] - 2.0 * ih * ih * entry.moment[3];
+            lane_first = std::min(lane_first, i);
+            lane_last = std::max(lane_last, i + 1);
+        }
+        start[b] = (lane_first > margin) ? lane_first - margin : 0;
+        stop[b] = std::min(n, lane_last + 1 + margin);
+        first = std::min(first, lane_first);
+        // g_y on [start, stop) needs g_m on [low, high] and g_s on [low, high + 1]
+        low = std::min(low, (start[b] > 0) ? start[b] - 1 : 0);
+        high = std::max(high, std::min(stop[b] - 1, n - 2));
+    }
+    if (first == n)
     {
         return;
     }
-    std::fill(g_y.begin(), g_y.end(), 0.0);
-    std::fill(g_s.begin(), g_s.end(), 0.0);
-    std::fill(g_m.begin(), g_m.end(), 0.0);
-    uint first = n, last = 0;
-    for (const SplineMoment &entry : moments)
+    if (first == 0)
     {
-        const uint i = entry.segment;
+        for (uint b = 0; b < L; b++)
+            g_s[b] *= spline_inverse_pivot[0];
+    }
+    for (uint i = std::max(first, 1u); i < n; i++)
+    {
+        const double upper = spline_upper[i - 1], pivot = spline_inverse_pivot[i];
+        for (uint b = 0; b < L; b++)
+            g_s[i * L + b] = (g_s[i * L + b] - upper * g_s[(i - 1) * L + b]) * pivot;
+    }
+    for (uint i = n - 1; i-- > low;)
+    {
+        const double multiplier = spline_multiplier[i + 1];
+        for (uint b = 0; b < L; b++)
+            g_s[i * L + b] -= multiplier * g_s[(i + 1) * L + b];
+    }
+    const double start_width = x[2] - x[0];
+    const double end_width = x[n - 1] - x[n - 3];
+    if (low <= 1)
+    {
+        const double c_0 = (h[0] + 2.0 * start_width) * h[1] / start_width, c_1 = h[0] * h[0] / start_width;
+        for (uint b = 0; b < L; b++)
+        {
+            g_m[b] += c_0 * g_s[b];
+            g_m[L + b] += c_1 * g_s[b];
+        }
+    }
+    for (uint i = std::max(low, 1u); i <= std::min(high + 1, n - 2); i++)
+    {
+        const double c_left = 3.0 * h[i], c_right = 3.0 * h[i - 1];
+        for (uint b = 0; b < L; b++)
+        {
+            g_m[(i - 1) * L + b] += c_left * g_s[i * L + b];
+            g_m[i * L + b] += c_right * g_s[i * L + b];
+        }
+    }
+    if (high + 3 >= n)
+    {
+        const double c_0 = h[n - 2] * h[n - 2] / end_width, c_1 = (2.0 * end_width + h[n - 2]) * h[n - 3] / end_width;
+        for (uint b = 0; b < L; b++)
+        {
+            g_m[(n - 3) * L + b] += c_0 * g_s[(n - 1) * L + b];
+            g_m[(n - 2) * L + b] += c_1 * g_s[(n - 1) * L + b];
+        }
+    }
+    for (uint i = low; i <= high; i++)
+    {
         const double ih = inverse_h[i];
-        g_y[i] += entry.moment[0];
-        g_s[i] += entry.moment[1] - 2.0 * ih * entry.moment[2] + ih * ih * entry.moment[3];
-        g_s[i + 1] += -ih * entry.moment[2] + ih * ih * entry.moment[3];
-        g_m[i] += 3.0 * ih * entry.moment[2] - 2.0 * ih * ih * entry.moment[3];
-        first = std::min(first, i);
-        last = std::max(last, i + 1);
+        for (uint b = 0; b < L; b++)
+        {
+            g_y[(i + 1) * L + b] += ih * g_m[i * L + b];
+            g_y[i * L + b] -= ih * g_m[i * L + b];
+        }
     }
-    g_s[0] *= spline_inverse_pivot[0];
-    for (uint i = 1; i < n; i++)
+    for (uint b = 0; b < count; b++)
     {
-        g_s[i] = (g_s[i] - spline_upper[i - 1] * g_s[i - 1]) * spline_inverse_pivot[i];
+        if (stop[b] == 0)
+        {
+            continue;
+        }
+        rows[b]->start = start[b];
+        rows[b]->weight.resize(stop[b] - start[b]);
+        for (uint j = start[b]; j < stop[b]; j++)
+            rows[b]->weight[j - start[b]] = g_y[j * L + b];
     }
-    for (uint i = n - 1; i-- > 0;)
-    {
-        g_s[i] -= spline_multiplier[i + 1] * g_s[i + 1];
-    }
-    const double start = x[2] - x[0];
-    const double end = x[n - 1] - x[n - 3];
-    g_m[0] += (h[0] + 2.0 * start) * h[1] / start * g_s[0];
-    g_m[1] += h[0] * h[0] / start * g_s[0];
-    for (uint i = 1; i + 1 < n; i++)
-    {
-        g_m[i - 1] += 3.0 * h[i] * g_s[i];
-        g_m[i] += 3.0 * h[i - 1] * g_s[i];
-    }
-    g_m[n - 3] += h[n - 2] * h[n - 2] / end * g_s[n - 1];
-    g_m[n - 2] += (2.0 * end + h[n - 2]) * h[n - 3] / end * g_s[n - 1];
-    for (uint i = 0; i + 1 < n; i++)
-    {
-        g_y[i + 1] += inverse_h[i] * g_m[i];
-        g_y[i] -= inverse_h[i] * g_m[i];
-    }
-    constexpr uint margin = 64;
-    row.start = (first > margin) ? first - margin : 0;
-    const uint stop = std::min(n, last + 1 + margin);
-    row.weight.assign(g_y.begin() + row.start, g_y.begin() + stop);
+    const uint touched = std::min(low, first);
+    const uint lowest = (touched > 0) ? touched - 1 : 0;
+    std::fill(g_y.begin() + lowest * L, g_y.end(), 0.0);
+    std::fill(g_s.begin() + lowest * L, g_s.end(), 0.0);
+    std::fill(g_m.begin() + lowest * L, g_m.end(), 0.0);
 }
 
 void pylevin::factor_spline_grid()
@@ -1676,7 +2064,7 @@ double pylevin::iterate_pieces(double A, double B, uint col, uint i_integrand, u
                                const std::function<double(double, double, uint)> &integrate, const std::string &label,
                                const std::function<double(double)> &envelope)
 {
-    uint tid = omp_get_thread_num();
+    uint tid = current_thread;
     const uint p = precomp_index(i_integrand, tid);
     std::vector<double> &stored_bisection = bisection[p];
     const bool keep_weights = storing_weights(col) && !bisection_set;
@@ -1714,6 +2102,7 @@ double pylevin::iterate_pieces(double A, double B, uint col, uint i_integrand, u
         return pow(I_full - I_half, 2) + unresolved * unresolved;
     };
     std::vector<double> x_sub{A};
+    x_sub.reserve(smax + 4);
     if (too_wide(A, B))
     {
         const double start = std::max(A, x_turn);
@@ -1737,6 +2126,8 @@ double pylevin::iterate_pieces(double A, double B, uint col, uint i_integrand, u
     x_sub.push_back(B);
     const uint pieces = static_cast<uint>(x_sub.size()) - 1;
     std::vector<double> approximations, error_estimates;
+    approximations.reserve(smax + 3);
+    error_estimates.reserve(smax + 3);
     double result = 0.0;
     for (uint piece = 0; piece < pieces; piece++)
     {
@@ -1754,7 +2145,7 @@ double pylevin::iterate_pieces(double A, double B, uint col, uint i_integrand, u
     uint sub = pieces;
     while (sub <= smax + 1)
     {
-        if (abs(result - previous) <= GSL_MAX(tol_rel * abs(result), tol_abs) && (sqrt(accumulate(error_estimates.begin(), error_estimates.end(), 0.0)) <= GSL_MAX(tol_rel * abs(result), tol_abs)))
+        if (abs(result - previous) <= std::max(tol_rel * abs(result), tol_abs) && (sqrt(accumulate(error_estimates.begin(), error_estimates.end(), 0.0)) <= std::max(tol_rel * abs(result), tol_abs)))
         {
             store_bisection(x_sub);
             return result;
@@ -1834,7 +2225,14 @@ namespace
         {
             return (nu == 0.0) ? 1.0 : 0.0;
         }
-        const double cap = (nu < 1.0) ? 1.0 : 0.6748 * std::pow(nu, -1.0 / 3.0);
+        // the cap depends on the order only, which stays the same over the nodes of an integral
+        thread_local double last_nu = -1.0, last_cap = 1.0;
+        if (nu != last_nu)
+        {
+            last_nu = nu;
+            last_cap = (nu < 1.0) ? 1.0 : 0.6748 * std::pow(nu, -1.0 / 3.0);
+        }
+        const double cap = last_cap;
         double value;
         if (z < nu)
         {
@@ -1864,41 +2262,196 @@ namespace
     }
 }
 
+namespace
+{
+    void derivative_row(bool spherical, uint ell, uint order, double z, double &r0, double &r1)
+    {
+        if (order == 0)
+        {
+            r0 = 1.0;
+            r1 = 0.0;
+            return;
+        }
+        const double inv_z = 1.0 / z;
+        if (order == 1)
+        {
+            r0 = ell * inv_z;
+            r1 = -1.0;
+            return;
+        }
+        r0 = ell * (ell - 1.0) * inv_z * inv_z - 1.0;
+        r1 = (spherical ? 2.0 : 1.0) * inv_z;
+    }
+}
+
+bool pylevin::derivative_spec(uint count, const double *k, const uint *ell, DerivSpec &spec) const
+{
+    if (!has_derivative)
+    {
+        return false;
+    }
+    const uint variable = thread_state[current_thread].variable;
+    bool any = false;
+    for (uint n = 0; n < count; n++)
+    {
+        spec.order[n] = derivative[n][variable];
+        any = any || spec.order[n] > 0;
+    }
+    spec.count = count;
+    spec.k = k;
+    spec.ell = ell;
+    return any;
+}
+
+void pylevin::derivative_coefficients(double x, const DerivSpec &spec, double *c) const
+{
+    const bool spherical = type % 2 == 0;
+    double r[3][2];
+    for (uint n = 0; n < spec.count; n++)
+    {
+        derivative_row(spherical, spec.ell[n], spec.order[n], spec.k[n] * x, r[n][0], r[n][1]);
+    }
+    for (uint i = 0; i < (1u << spec.count); i++)
+    {
+        double product = 1.0;
+        for (uint n = 0; n < spec.count; n++)
+        {
+            product *= r[n][(raised_orders[spec.count - 1][i] >> n) & 1];
+        }
+        c[i] = product;
+    }
+}
+
+double pylevin::derivative_value(double x, const DerivSpec &spec) const
+{
+    const bool spherical = type % 2 == 0;
+    double product = 1.0;
+    for (uint n = 0; n < spec.count; n++)
+    {
+        const uint ell = spec.ell[n];
+        const double z = spec.k[n] * x;
+        const double l = ell;
+        double value;
+        if (spec.order[n] == 0)
+        {
+            value = bessel(ell, z);
+        }
+        else if (spherical && spec.order[n] == 1)
+        {
+            value = (ell == 0) ? -bessel(1, z) : (l * bessel(ell - 1, z) - (l + 1.0) * bessel(ell + 1, z)) / (2.0 * l + 1.0);
+        }
+        else if (spherical)
+        {
+            value = -(2.0 * l * l + 2.0 * l - 1.0) / ((2.0 * l - 1.0) * (2.0 * l + 3.0)) * bessel(ell, z) + (l + 1.0) * (l + 2.0) / ((2.0 * l + 1.0) * (2.0 * l + 3.0)) * bessel(ell + 2, z);
+            if (ell >= 2)
+            {
+                value += l * (l - 1.0) / ((2.0 * l - 1.0) * (2.0 * l + 1.0)) * bessel(ell - 2, z);
+            }
+        }
+        else
+        {
+            auto J = [&](int nu)
+            { return (nu >= 0) ? bessel(nu, z) : ((-nu) % 2 ? -bessel(-nu, z) : bessel(-nu, z)); };
+            const int m = ell;
+            value = (spec.order[n] == 1) ? (J(m - 1) - J(m + 1)) / 2.0 : (J(m - 2) - 2.0 * J(m) + J(m + 2)) / 4.0;
+        }
+        product *= value;
+    }
+    return product;
+}
+
+double pylevin::derivative_envelope(double x, const DerivSpec &spec) const
+{
+    const bool spherical = type % 2 == 0;
+    double product = 1.0;
+    for (uint n = 0; n < spec.count; n++)
+    {
+        const double z = std::abs(spec.k[n] * x);
+        const double envelope = bessel_envelope(spherical, spec.ell[n], z);
+        if (spec.order[n] == 0)
+        {
+            product *= envelope;
+            continue;
+        }
+        if (z < 1e-100)
+        {
+            continue;
+        }
+        double r0, r1;
+        derivative_row(spherical, spec.ell[n], spec.order[n], z, r0, r1);
+        product *= std::min(1.0, envelope * (std::abs(r0) + std::abs(r1)));
+    }
+    return product;
+}
+
 double pylevin::iterate_single(double A, double B, uint col, uint i_integrand, double k, uint ell, uint smax, bool verbose)
 {
-    std::ostringstream label;
+    std::string label;
     if (verbose)
     {
-        label << " at k " << k << " and ell " << ell;
+        std::ostringstream stream;
+        stream << " at k " << k << " and ell " << ell;
+        label = stream.str();
     }
-    return iterate_pieces(A, B, col, i_integrand, smax, verbose, turning_point(k, ell), [&](double a, double b, uint c)
-                          { return integrate_single(a, b, c, i_integrand, k, ell); }, label.str(), [&](double x)
-                          { return bessel_envelope(type % 2 == 0, ell, k * x); });
+    DerivSpec spec;
+    const bool deriv = derivative_spec(1, &k, &ell, spec);
+    auto integrate = [&](double a, double b, uint c)
+    { return integrate_single(a, b, c, i_integrand, k, ell); };
+    auto envelope = [&](double x)
+    { return deriv ? derivative_envelope(x, spec) : bessel_envelope(type % 2 == 0, ell, k * x); };
+    // passed by reference: the lambdas exceed std::function's small buffer and would be copied to the heap
+    return iterate_pieces(A, B, col, i_integrand, smax, verbose, turning_point(k, ell), std::cref(integrate), label, std::cref(envelope));
 }
 
 double pylevin::iterate_double(double A, double B, uint col, uint i_integrand, double k_1, double k_2, uint ell_1, uint ell_2, uint smax, bool verbose)
 {
-    std::ostringstream label;
+    std::string label;
     if (verbose)
     {
-        label << " at k_1 " << k_1 << " at k_2 " << k_2 << " and ell_1 " << ell_1 << " and ell_2 " << ell_2;
+        std::ostringstream stream;
+        stream << " at k_1 " << k_1 << " at k_2 " << k_2 << " and ell_1 " << ell_1 << " and ell_2 " << ell_2;
+        label = stream.str();
     }
-    return iterate_pieces(A, B, col, i_integrand, smax, verbose, std::min(turning_point(k_1, ell_1), turning_point(k_2, ell_2)), [&](double a, double b, uint c)
-                          { return integrate_double(a, b, c, i_integrand, k_1, k_2, ell_1, ell_2); }, label.str(), [&](double x)
-                          { return bessel_envelope(type % 2 == 0, ell_1, k_1 * x) * bessel_envelope(type % 2 == 0, ell_2, k_2 * x); });
+    const double k[2] = {k_1, k_2};
+    const uint ell[2] = {ell_1, ell_2};
+    DerivSpec spec;
+    const bool deriv = derivative_spec(2, k, ell, spec);
+    auto integrate = [&](double a, double b, uint c)
+    { return integrate_double(a, b, c, i_integrand, k_1, k_2, ell_1, ell_2); };
+    auto envelope = [&](double x)
+    {
+        if (deriv)
+            return derivative_envelope(x, spec);
+        return bessel_envelope(type % 2 == 0, ell_1, k_1 * x) * bessel_envelope(type % 2 == 0, ell_2, k_2 * x);
+    };
+    return iterate_pieces(A, B, col, i_integrand, smax, verbose, std::min(turning_point(k_1, ell_1), turning_point(k_2, ell_2)), std::cref(integrate), label,
+                          std::cref(envelope));
 }
 
 double pylevin::iterate_triple(double A, double B, uint col, uint i_integrand, double k_1, double k_2, double k_3, uint ell_1, uint ell_2, uint ell_3, uint smax, bool verbose)
 {
-    std::ostringstream label;
+    std::string label;
     if (verbose)
     {
-        label << " at k_1 " << k_1 << " at k_2 " << k_2 << " and ell_1 " << ell_1 << " and ell_2 " << ell_2;
+        std::ostringstream stream;
+        stream << " at k_1 " << k_1 << " at k_2 " << k_2 << " and ell_1 " << ell_1 << " and ell_2 " << ell_2;
+        label = stream.str();
     }
-    return iterate_pieces(A, B, col, i_integrand, smax, verbose, std::min({turning_point(k_1, ell_1), turning_point(k_2, ell_2), turning_point(k_3, ell_3)}), [&](double a, double b, uint c)
-                          { return integrate_triple(a, b, c, i_integrand, k_1, k_2, k_3, ell_1, ell_2, ell_3); }, label.str(), [&](double x)
-                          { const bool spherical = type % 2 == 0;
-                            return bessel_envelope(spherical, ell_1, k_1 * x) * bessel_envelope(spherical, ell_2, k_2 * x) * bessel_envelope(spherical, ell_3, k_3 * x); });
+    const double k[3] = {k_1, k_2, k_3};
+    const uint ell[3] = {ell_1, ell_2, ell_3};
+    DerivSpec spec;
+    const bool deriv = derivative_spec(3, k, ell, spec);
+    auto integrate = [&](double a, double b, uint c)
+    { return integrate_triple(a, b, c, i_integrand, k_1, k_2, k_3, ell_1, ell_2, ell_3); };
+    auto envelope = [&](double x)
+    {
+        if (deriv)
+            return derivative_envelope(x, spec);
+        const bool spherical = type % 2 == 0;
+        return bessel_envelope(spherical, ell_1, k_1 * x) * bessel_envelope(spherical, ell_2, k_2 * x) * bessel_envelope(spherical, ell_3, k_3 * x);
+    };
+    return iterate_pieces(A, B, col, i_integrand, smax, verbose, std::min({turning_point(k_1, ell_1), turning_point(k_2, ell_2), turning_point(k_3, ell_3)}),
+                          std::cref(integrate), label, std::cref(envelope));
 }
 
 double pylevin::levin_integrate_single_bessel(double x_min, double x_max, double k, uint ell, uint i_integrand)
@@ -1931,7 +2484,7 @@ void pylevin::allocate_variables_for_lse()
 std::vector<uint> pylevin::prepare_call(uint count, const array_double &x_min, const array_double &x_max,
                                         const std::array<const array_double *, 3> &k, const std::array<const array_int *, 3> &ell,
                                         const pybind11::array_t<double> &result, const std::optional<array_int> &integrand,
-                                        std::array<std::vector<uint>, 3> &orders)
+                                        std::array<std::vector<uint>, 3> &orders, const std::optional<array_int> &derivative_in)
 {
     static const char *const types[3] = {"0 or 1", "2 or 3", "4 or 5"};
     if (d != (2u << (count - 1)))
@@ -1970,8 +2523,47 @@ std::vector<uint> pylevin::prepare_call(uint count, const array_double &x_min, c
             check_non_negative(*k[n], k_names[n]);
         }
     }
+    std::array<std::vector<uint>, 3> derivative_new;
+    bool any_derivative = false;
+    if (derivative_in)
+    {
+        const array_int &dv = *derivative_in;
+        const bool shape_ok = (dv.ndim() == 1 && count == 1 && dv.shape(0) == static_cast<ssize_t>(size_variables)) ||
+                              (dv.ndim() == 2 && dv.shape(0) == static_cast<ssize_t>(size_variables) && dv.shape(1) == static_cast<ssize_t>(count));
+        if (!shape_ok)
+        {
+            throw std::invalid_argument(count == 1 ? "derivative must have shape (M,), one order per integration variable"
+                                                   : "derivative must have shape (M, " + std::to_string(count) + "), one order per variable and Bessel function");
+        }
+        for (uint n = 0; n < count; n++)
+        {
+            derivative_new[n].resize(size_variables);
+            for (uint v = 0; v < size_variables; v++)
+            {
+                const std::int64_t value = dv.data()[static_cast<size_t>(v) * count + n];
+                if (value < 0 || value > 2)
+                {
+                    throw std::range_error("derivative orders must be 0, 1 or 2");
+                }
+                derivative_new[n][v] = value;
+                any_derivative = any_derivative || value > 0;
+            }
+        }
+    }
+    if (!any_derivative)
+    {
+        for (uint n = 0; n < 3; n++)
+            derivative_new[n].clear();
+    }
     std::vector<uint> integrand_of = integrand_indices(integrand);
     check_call(result);
+    if (bisection_set && derivative_new != derivative)
+    {
+        throw std::invalid_argument("derivative must be the same as in the first call, whose subintervals and rules are stored; "
+                                    "call set_levin or create a new instance for other integrals");
+    }
+    derivative = derivative_new;
+    has_derivative = any_derivative;
     return integrand_of;
 }
 
@@ -1997,14 +2589,18 @@ void pylevin::integrate_all(pybind11::array_t<double> &result, const std::vector
             allocate_variables_for_lse();
         }
     }
+    call_counter++;
+    share_pieces = !repeat && !is_diagonal && n_integrand > 1 && size_variables >= n_integrand;
     auto evaluate = [&](uint i_variable, uint i_integrand)
     {
         const uint tid = omp_get_thread_num();
         thread_state[tid].variable = i_variable;
         if (repeat)
         {
-            return integrate_lse_set(i_integrand);
+            return integrate_lse_set(i_integrand, tid);
         }
+        current_thread = tid;
+        thread_state[tid].integrand = i_integrand;
         if (first)
         {
             return bisect(i_variable, i_integrand);
@@ -2053,6 +2649,7 @@ void pylevin::integrate_all(pybind11::array_t<double> &result, const std::vector
             }
         }
     }
+    share_pieces = false;
     if (first)
     {
         bisection_set = true;
@@ -2064,30 +2661,30 @@ void pylevin::integrate_all(pybind11::array_t<double> &result, const std::vector
     }
 }
 
-void pylevin::levin_integrate_bessel_single(const array_double &x_min_in, const array_double &x_max_in, const array_double &k_in, const array_int &ell_in, pybind11::array_t<double> &result, const std::optional<array_int> &integrand_in)
+void pylevin::levin_integrate_bessel_single(const array_double &x_min_in, const array_double &x_max_in, const array_double &k_in, const array_int &ell_in, pybind11::array_t<double> &result, const std::optional<array_int> &integrand_in, const std::optional<array_int> &derivative_in)
 {
     std::array<std::vector<uint>, 3> ell;
-    const std::vector<uint> integrand_of = prepare_call(1, x_min_in, x_max_in, {&k_in, nullptr, nullptr}, {&ell_in, nullptr, nullptr}, result, integrand_in, ell);
+    const std::vector<uint> integrand_of = prepare_call(1, x_min_in, x_max_in, {&k_in, nullptr, nullptr}, {&ell_in, nullptr, nullptr}, result, integrand_in, ell, derivative_in);
     const double *x_min = x_min_in.data(), *x_max = x_max_in.data(), *k = k_in.data();
     integrate_all(result, integrand_of, [&](uint v, uint i)
                   { return levin_integrate_single_bessel(x_min[v], x_max[v], k[v], ell[0][v], i); }, [&](uint v, uint i, double a, double b)
                   { return integrate_single(a, b, n_col, i, k[v], ell[0][v]); });
 }
 
-void pylevin::levin_integrate_bessel_double(const array_double &x_min_in, const array_double &x_max_in, const array_double &k_1_in, const array_double &k_2_in, const array_int &ell_1_in, const array_int &ell_2_in, pybind11::array_t<double> &result, const std::optional<array_int> &integrand_in)
+void pylevin::levin_integrate_bessel_double(const array_double &x_min_in, const array_double &x_max_in, const array_double &k_1_in, const array_double &k_2_in, const array_int &ell_1_in, const array_int &ell_2_in, pybind11::array_t<double> &result, const std::optional<array_int> &integrand_in, const std::optional<array_int> &derivative_in)
 {
     std::array<std::vector<uint>, 3> ell;
-    const std::vector<uint> integrand_of = prepare_call(2, x_min_in, x_max_in, {&k_1_in, &k_2_in, nullptr}, {&ell_1_in, &ell_2_in, nullptr}, result, integrand_in, ell);
+    const std::vector<uint> integrand_of = prepare_call(2, x_min_in, x_max_in, {&k_1_in, &k_2_in, nullptr}, {&ell_1_in, &ell_2_in, nullptr}, result, integrand_in, ell, derivative_in);
     const double *x_min = x_min_in.data(), *x_max = x_max_in.data(), *k_1 = k_1_in.data(), *k_2 = k_2_in.data();
     integrate_all(result, integrand_of, [&](uint v, uint i)
                   { return levin_integrate_double_bessel(x_min[v], x_max[v], k_1[v], k_2[v], ell[0][v], ell[1][v], i); }, [&](uint v, uint i, double a, double b)
                   { return integrate_double(a, b, n_col, i, k_1[v], k_2[v], ell[0][v], ell[1][v]); });
 }
 
-void pylevin::levin_integrate_bessel_triple(const array_double &x_min_in, const array_double &x_max_in, const array_double &k_1_in, const array_double &k_2_in, const array_double &k_3_in, const array_int &ell_1_in, const array_int &ell_2_in, const array_int &ell_3_in, pybind11::array_t<double> &result, const std::optional<array_int> &integrand_in)
+void pylevin::levin_integrate_bessel_triple(const array_double &x_min_in, const array_double &x_max_in, const array_double &k_1_in, const array_double &k_2_in, const array_double &k_3_in, const array_int &ell_1_in, const array_int &ell_2_in, const array_int &ell_3_in, pybind11::array_t<double> &result, const std::optional<array_int> &integrand_in, const std::optional<array_int> &derivative_in)
 {
     std::array<std::vector<uint>, 3> ell;
-    const std::vector<uint> integrand_of = prepare_call(3, x_min_in, x_max_in, {&k_1_in, &k_2_in, &k_3_in}, {&ell_1_in, &ell_2_in, &ell_3_in}, result, integrand_in, ell);
+    const std::vector<uint> integrand_of = prepare_call(3, x_min_in, x_max_in, {&k_1_in, &k_2_in, &k_3_in}, {&ell_1_in, &ell_2_in, &ell_3_in}, result, integrand_in, ell, derivative_in);
     const double *x_min = x_min_in.data(), *x_max = x_max_in.data(), *k_1 = k_1_in.data(), *k_2 = k_2_in.data(), *k_3 = k_3_in.data();
     integrate_all(result, integrand_of, [&](uint v, uint i)
                   { return levin_integrate_triple_bessel(x_min[v], x_max[v], k_1[v], k_2[v], k_3[v], ell[0][v], ell[1][v], ell[2][v], i); }, [&](uint v, uint i, double a, double b)

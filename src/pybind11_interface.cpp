@@ -244,16 +244,17 @@ PYBIND11_MODULE(pylevin, m)
 )mydelimiter")
          .def("levin_integrate_bessel_single",
               [](pylevin &self, const pylevin::array_double &x_min, const pylevin::array_double &x_max, const pylevin::array_double &k,
-                 const pylevin::array_int &ell, const py::object &result_in, const std::optional<pylevin::array_int> &integrand)
+                 const pylevin::array_int &ell, const py::object &result_in, const std::optional<pylevin::array_int> &integrand,
+                 const std::optional<pylevin::array_int> &derivative)
               {
                    {
                         py::array_t<double> result = as_result(result_in);
                         py::gil_scoped_release release;
-                        self.levin_integrate_bessel_single(x_min, x_max, k, ell, result, integrand);
+                        self.levin_integrate_bessel_single(x_min, x_max, k, ell, result, integrand, derivative);
                    }
                    warn_unconverged(self);
               },
-              "x_min"_a, "x_max"_a, "k"_a, "ell"_a, "result"_a, py::arg("integrand") = py::none(), R"mydelimiter(
+              "x_min"_a, "x_max"_a, "k"_a, "ell"_a, "result"_a, py::arg("integrand") = py::none(), py::arg("derivative") = py::none(), R"mydelimiter(
     Integrates int_a^b j_ell(k x) f_j(x) dx for type 0 or 1.
 
     .. math::
@@ -280,12 +281,21 @@ PYBIND11_MODULE(pylevin, m)
         so that many variables can share an integrand (e.g. all multipoles of
         integrands depending on k only). Default: variable i uses integrand i
         (then M = N). Like k and ell it must not change between calls.
+    derivative : 1d int array, shape (M,), optional
+        Order d (0, 1 or 2) of the derivative of the Bessel function with
+        respect to its argument, per variable: variable i integrates
+        j_ell^(d)(k x) f_j(x), e.g. j_ell''(k chi) for redshift-space
+        distortions. Default: no derivatives. Like k and ell it must not
+        change between calls.
 
     Notes
     -----
     x_min, x_max and k must be finite, and for spherical Bessel functions
     (types 0, 2, 4) non-negative (otherwise ValueError); cylindrical ones also
-    allow negative x. The first call determines the subintervals and stores every integral
+    allow negative x. Derivatives use j^(d) = r_0 j_ell + r_1 j_(ell+1), the
+    recursion of the Levin ODE, so they cost no extra Bessel functions; the
+    smooth path (x_min = 0 or k (x_max - x_min) < non_oscillatory) uses the
+    regular forms in j_(ell-2) ... j_(ell+2). The first call determines the subintervals and stores every integral
     as a quadrature rule, later calls only evaluate the rules for the current
     integrands (see set_levin and update_integrand). With verbose (set_levin),
     integrals that reach the maximum number of bisections before the
@@ -294,16 +304,17 @@ PYBIND11_MODULE(pylevin, m)
          .def("levin_integrate_bessel_double",
               [](pylevin &self, const pylevin::array_double &x_min, const pylevin::array_double &x_max, const pylevin::array_double &k_1,
                  const pylevin::array_double &k_2, const pylevin::array_int &ell_1, const pylevin::array_int &ell_2, const py::object &result_in,
-                 const std::optional<pylevin::array_int> &integrand)
+                 const std::optional<pylevin::array_int> &integrand,
+                 const std::optional<pylevin::array_int> &derivative)
               {
                    {
                         py::array_t<double> result = as_result(result_in);
                         py::gil_scoped_release release;
-                        self.levin_integrate_bessel_double(x_min, x_max, k_1, k_2, ell_1, ell_2, result, integrand);
+                        self.levin_integrate_bessel_double(x_min, x_max, k_1, k_2, ell_1, ell_2, result, integrand, derivative);
                    }
                    warn_unconverged(self);
               },
-              "x_min"_a, "x_max"_a, "k_1"_a, "k_2"_a, "ell_1"_a, "ell_2"_a, "result"_a, py::arg("integrand") = py::none(), R"mydelimiter(
+              "x_min"_a, "x_max"_a, "k_1"_a, "k_2"_a, "ell_1"_a, "ell_2"_a, "result"_a, py::arg("integrand") = py::none(), py::arg("derivative") = py::none(), R"mydelimiter(
     Integrates int_a^b j_ell_1(k_1 x) j_ell_2(k_2 x) f_j(x) dx for type 2 or 3.
 
     .. math::
@@ -330,12 +341,21 @@ PYBIND11_MODULE(pylevin, m)
         so that many variables can share an integrand (e.g. all multipoles of
         integrands depending on k only). Default: variable i uses integrand i
         (then M = N). Like k and ell it must not change between calls.
+    derivative : 2d int array, shape (M, 2), optional
+        Orders (0, 1 or 2) of the derivatives of the 2 Bessel functions
+        with respect to their arguments, column n for the n-th function:
+        [2, 0] integrates j_ell_1''(k_1 x) j_ell_2(k_2 x) f_j(x).
+        Default: no derivatives. Like k and ell it must not change between
+        calls.
 
     Notes
     -----
     x_min, x_max and k must be finite, and for spherical Bessel functions
     (types 0, 2, 4) non-negative (otherwise ValueError); cylindrical ones also
-    allow negative x. The first call determines the subintervals and stores every integral
+    allow negative x. Derivatives use j^(d) = r_0 j_ell + r_1 j_(ell+1), the
+    recursion of the Levin ODE, so they cost no extra Bessel functions; the
+    smooth path (x_min = 0 or k (x_max - x_min) < non_oscillatory) uses the
+    regular forms in j_(ell-2) ... j_(ell+2). The first call determines the subintervals and stores every integral
     as a quadrature rule, later calls only evaluate the rules for the current
     integrands (see set_levin and update_integrand). With verbose (set_levin),
     integrals that reach the maximum number of bisections before the
@@ -344,16 +364,17 @@ PYBIND11_MODULE(pylevin, m)
          .def("levin_integrate_bessel_triple",
               [](pylevin &self, const pylevin::array_double &x_min, const pylevin::array_double &x_max, const pylevin::array_double &k_1,
                  const pylevin::array_double &k_2, const pylevin::array_double &k_3, const pylevin::array_int &ell_1, const pylevin::array_int &ell_2,
-                 const pylevin::array_int &ell_3, const py::object &result_in, const std::optional<pylevin::array_int> &integrand)
+                 const pylevin::array_int &ell_3, const py::object &result_in, const std::optional<pylevin::array_int> &integrand,
+                 const std::optional<pylevin::array_int> &derivative)
               {
                    {
                         py::array_t<double> result = as_result(result_in);
                         py::gil_scoped_release release;
-                        self.levin_integrate_bessel_triple(x_min, x_max, k_1, k_2, k_3, ell_1, ell_2, ell_3, result, integrand);
+                        self.levin_integrate_bessel_triple(x_min, x_max, k_1, k_2, k_3, ell_1, ell_2, ell_3, result, integrand, derivative);
                    }
                    warn_unconverged(self);
               },
-              "x_min"_a, "x_max"_a, "k_1"_a, "k_2"_a, "k_3"_a, "ell_1"_a, "ell_2"_a, "ell_3"_a, "result"_a, py::arg("integrand") = py::none(), R"mydelimiter(
+              "x_min"_a, "x_max"_a, "k_1"_a, "k_2"_a, "k_3"_a, "ell_1"_a, "ell_2"_a, "ell_3"_a, "result"_a, py::arg("integrand") = py::none(), py::arg("derivative") = py::none(), R"mydelimiter(
     Integrates int_a^b j_ell_1(k_1 x) j_ell_2(k_2 x) j_ell_3(k_3 x) f_j(x) dx for type 4 or 5.
 
     .. math::
@@ -380,12 +401,21 @@ PYBIND11_MODULE(pylevin, m)
         so that many variables can share an integrand (e.g. all multipoles of
         integrands depending on k only). Default: variable i uses integrand i
         (then M = N). Like k and ell it must not change between calls.
+    derivative : 2d int array, shape (M, 3), optional
+        Orders (0, 1 or 2) of the derivatives of the 3 Bessel functions
+        with respect to their arguments, column n for the n-th function:
+        [2, 0, 0] integrates j_ell_1''(k_1 x) j_ell_2(k_2 x) j_ell_3(k_3 x) f_j(x).
+        Default: no derivatives. Like k and ell it must not change between
+        calls.
 
     Notes
     -----
     x_min, x_max and k must be finite, and for spherical Bessel functions
     (types 0, 2, 4) non-negative (otherwise ValueError); cylindrical ones also
-    allow negative x. The first call determines the subintervals and stores every integral
+    allow negative x. Derivatives use j^(d) = r_0 j_ell + r_1 j_(ell+1), the
+    recursion of the Levin ODE, so they cost no extra Bessel functions; the
+    smooth path (x_min = 0 or k (x_max - x_min) < non_oscillatory) uses the
+    regular forms in j_(ell-2) ... j_(ell+2). The first call determines the subintervals and stores every integral
     as a quadrature rule, later calls only evaluate the rules for the current
     integrands (see set_levin and update_integrand). With verbose (set_levin),
     integrals that reach the maximum number of bisections before the
